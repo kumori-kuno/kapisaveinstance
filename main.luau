@@ -521,6 +521,100 @@ local function makeStatus(enabled)
 	return function(text) label.Text = "kUSI: " .. text end, function() task.delay(2, gui.Destroy, gui) end
 end
 
+--------------------------------------------------------------- copy box
+-- a small window with the link (or the file text) in a TextBox: click it, Ctrl+A, Ctrl+C
+local MAX_BOX = 190000 -- TextBoxes choke past ~200k characters
+local function showCopyBox(title, text)
+	local function build()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "kUSI_Copy"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 1e6 + 1
+		local frame = Instance.new("Frame")
+		frame.AnchorPoint = Vector2.new(0.5, 0.5)
+		frame.Position = UDim2.fromScale(0.5, 0.5)
+		frame.Size = UDim2.fromOffset(520, 130)
+		frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+		frame.Parent = gui
+		Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+		local head = Instance.new("TextLabel")
+		head.BackgroundTransparency = 1
+		head.Position = UDim2.fromOffset(12, 6)
+		head.Size = UDim2.new(1, -50, 0, 26)
+		head.Font = Enum.Font.GothamBold
+		head.TextSize = 15
+		head.TextColor3 = Color3.new(1, 1, 1)
+		head.TextXAlignment = Enum.TextXAlignment.Left
+		head.Text = "kUSI: " .. title
+		head.Parent = frame
+		local close = Instance.new("TextButton")
+		close.Size = UDim2.fromOffset(26, 26)
+		close.Position = UDim2.new(1, -34, 0, 6)
+		close.BackgroundColor3 = Color3.fromRGB(200, 40, 40)
+		close.Font = Enum.Font.GothamBold
+		close.TextSize = 14
+		close.TextColor3 = Color3.new(1, 1, 1)
+		close.Text = "X"
+		close.Parent = frame
+		Instance.new("UICorner", close).CornerRadius = UDim.new(0, 6)
+		close.MouseButton1Click:Connect(function() gui:Destroy() end)
+		local box = Instance.new("TextBox")
+		box.Position = UDim2.fromOffset(12, 40)
+		box.Size = UDim2.new(1, -24, 0, 44)
+		box.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		box.Font = Enum.Font.Code
+		box.TextSize = 15
+		box.TextColor3 = Color3.new(1, 1, 1)
+		box.ClearTextOnFocus = false
+		box.TextEditable = true
+		box.TextWrapped = false
+		box.ClipsDescendants = true
+		box.TextXAlignment = Enum.TextXAlignment.Left
+		box.Text = #text > MAX_BOX and text:sub(1, MAX_BOX) or text
+		box.Parent = frame
+		Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+		-- clicking selects everything, ready for Ctrl+C
+		box.Focused:Connect(function()
+			box.CursorPosition = #box.Text + 1
+			box.SelectionStart = 1
+		end)
+		-- edits don't stick: the box always holds the real value
+		local real = box.Text
+		box.FocusLost:Connect(function() box.Text = real end)
+		local hint = Instance.new("TextLabel")
+		hint.BackgroundTransparency = 1
+		hint.Position = UDim2.fromOffset(12, 92)
+		hint.Size = UDim2.new(1, -24, 0, 28)
+		hint.Font = Enum.Font.Gotham
+		hint.TextSize = 13
+		hint.TextColor3 = Color3.fromRGB(170, 170, 180)
+		hint.TextXAlignment = Enum.TextXAlignment.Left
+		hint.TextWrapped = true
+		hint.Text = #text > MAX_BOX and "too big for a box: only the start is here, the full text was returned by saveinstance"
+			or "click the box, then Ctrl+C"
+		hint.Parent = frame
+		return gui
+	end
+	local RunService = game:GetService("RunService")
+	-- client / edit mode: our own screen. Server in a play test: every player's screen
+	if RunService:IsClient() or not RunService:IsRunning() then
+		local gui = build()
+		if protectgui then pcall(protectgui, gui) end
+		local parent = gethui and select(2, pcall(gethui))
+		if typeof(parent) ~= "Instance" then parent = game:GetService("CoreGui") end
+		if not pcall(function() gui.Parent = parent end) then
+			local lp = Players.LocalPlayer
+			gui.Parent = lp and lp:FindFirstChildOfClass("PlayerGui")
+		end
+	else
+		for _, plr in Players:GetPlayers() do
+			local pg = plr:FindFirstChildOfClass("PlayerGui")
+			if pg then build().Parent = pg end
+		end
+	end
+end
+
 --------------------------------------------------------------- the saver
 local PLACE_SERVICES = { "Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui", "StarterPack",
 	"StarterPlayer", "SoundService", "Teams", "Chat", "TextChatService", "MaterialService", "LocalizationService" }
@@ -1377,6 +1471,9 @@ end
 		print(("[kUSI] no writefile here: saveinstance returned the file text%s. Paste it into a file named %s and open it in Studio.")
 			:format(setclipboard and " and copied it to the clipboard" or "", path))
 	end
+	-- always shown: without an executor this box is the only way to copy the result
+	if link then pcall(showCopyBox, ("uploaded to %s (kept %s)"):format(linkHost.name, linkHost.keeps), link)
+	elseif not savedTo then pcall(showCopyBox, "file text (paste into " .. path .. ")", xml) end
 	if terrainNote then print("[kUSI] " .. terrainNote) end
 	if terrainGridIsReal then print("[kUSI] terrain saved from the real SmoothGrid") end
 	if #list > 0 then print("[kUSI] values left out (Studio uses defaults): " .. table.concat(list, ", ")) end
