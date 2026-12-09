@@ -85,14 +85,21 @@ local function uploadFile(filename, data)
 	local errors = {}
 	for _, host in UPLOAD_HOSTS do
 		local boundary = "kUSI" .. HttpService:GenerateGUID(false):gsub("-", "")
+		-- small header and footer strings with the file in between: the body is built with ONE
+		-- copy of the file (before, "header .. data .. footer" + table.concat made two, per host)
 		local parts = {}
 		for k, v in host.extra or {} do
 			table.insert(parts, "--" .. boundary .. '\r\nContent-Disposition: form-data; name="' .. k .. '"\r\n\r\n' .. v .. "\r\n")
 		end
 		table.insert(parts, "--" .. boundary .. '\r\nContent-Disposition: form-data; name="' .. host.field .. '"; filename="'
-			.. filename:gsub('[%c"\\]', "_") .. '"\r\nContent-Type: application/octet-stream\r\n\r\n' .. data .. "\r\n")
-		table.insert(parts, "--" .. boundary .. "--\r\n")
-		local ok, body = httppost(host.url, table.concat(parts), { ["Content-Type"] = "multipart/form-data; boundary=" .. boundary })
+			.. (filename:gsub('[%c"\\]', "_")) .. '"\r\nContent-Type: application/octet-stream\r\n\r\n')
+		table.insert(parts, data)
+		table.insert(parts, "\r\n--" .. boundary .. "--\r\n")
+		local payload = table.concat(parts)
+		parts = nil
+		local ok, body = httppost(host.url, payload, { ["Content-Type"] = "multipart/form-data; boundary=" .. boundary })
+		payload = nil
+		task.wait() -- lets the last attempt's copy get collected before the next host
 		local link
 		if ok and type(body) == "string" then
 			if host.kind == "plain" then
@@ -1291,10 +1298,38 @@ end
 	end
 	table.insert(out, "</roblox>")
 	local xml = table.concat(out)
+	table.clear(out) -- the pieces aren't needed anymore, let them go before the checks/upload
+	out = nil
 
 	------------------------------------------------ structure check
-	local opens = select(2, xml:gsub("<Item ", ""))
-	local closes = select(2, xml:gsub("</Item>", ""))
+	-- counted with find (no copies): gsub built two more full-size strings and ran Studio out of memory
+	-- CDATA (script sources) is skipped: real sources can contain "<Item " / "</Item>" as text,
+	-- which made a fine file look broken
+	local opens, closes = 0, 0
+	do
+		local at, len = 1, #xml
+		local nOpen = string.find(xml, "<Item ", 1, true)
+		local nClose = string.find(xml, "</Item>", 1, true)
+		local nData = string.find(xml, "<![CDATA[", 1, true)
+		while at <= len do
+			local best = math.min(nOpen or math.huge, nClose or math.huge, nData or math.huge)
+			if best == math.huge then break end
+			if best == nData then
+				local _, e = string.find(xml, CLOSE, nData + 9, true)
+				at = (e or len) + 1
+			elseif best == nOpen then
+				opens += 1
+				at = nOpen + 6
+			else
+				closes += 1
+				at = nClose + 7
+			end
+			-- refresh only the markers we've passed
+			if nOpen and nOpen < at then nOpen = string.find(xml, "<Item ", at, true) end
+			if nClose and nClose < at then nClose = string.find(xml, "</Item>", at, true) end
+			if nData and nData < at then nData = string.find(xml, "<![CDATA[", at, true) end
+		end
+	end
 	assert(opens == closes, ("[kUSI] broken structure: %d <Item> vs %d </Item>"):format(opens, closes))
 	assert(utf8.len(xml) ~= nil, "[kUSI] the file has invalid UTF-8")
 
