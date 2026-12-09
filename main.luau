@@ -675,6 +675,13 @@ local function saveinstance(target, options, extra)
 			src = "-- kUSI: noscripts is on"
 		elseif decompileIgnore[obj] or decompileIgnore[obj.ClassName] then
 			src = "-- kUSI: in DecompileIgnore"
+		end
+		-- the real source when this side can read it (command bar / plugin level): no decompiling needed
+		if not src and not OPTIONS.noscripts and not (decompileIgnore[obj] or decompileIgnore[obj.ClassName]) then
+			local okS, real = pcall(function() return obj.Source end)
+			if okS and type(real) == "string" and real ~= "" then src = real decompiled += 1 end
+		end
+		if src then
 		elseif OPTIONS.Decompile then
 			local fn = decompile or exists({ "decompile", "Decompile" }, "function")
 			if not fn then
@@ -750,6 +757,15 @@ local function saveinstance(target, options, extra)
 			for _, s in PLACE_SERVICES do
 				local ok, svc = pcall(game.FindService, game, s)
 				if ok and svc then table.insert(roots, svc) end
+			end
+			-- server-only services: saved whenever this side can actually see into them
+			-- (server / command bar / no executor). On a client they're empty, so they're skipped.
+			for _, s in { "ServerStorage", "ServerScriptService" } do
+				local ok, svc = pcall(game.FindService, game, s)
+				if ok and svc then
+					local okC, kids = pcall(svc.GetChildren, svc)
+					if okC and #kids > 0 then table.insert(roots, svc) end
+				end
 			end
 		end
 	else
