@@ -452,6 +452,26 @@ local function hiddenBinary(obj, className, prop)
 	return nil
 end
 
+---------------------------------------------------------------- serialized name → public twin
+-- Hidden (NotScriptable) names the file format uses, and where the same value is readable
+-- without an executor. Anything not listed falls back to "strip _xml / capitalize" guessing.
+local SERIAL_TWIN = {
+	size = "Size",
+	Color3uint8 = "Color",
+	shape = "Shape",
+	formFactorRaw = "FormFactor",
+	MaterialVariantSerialized = "MaterialVariant",
+	WorldPivotData = "WorldPivot",
+	xmlRead_MaxDistance_3 = "RollOffMaxDistance",
+	size_xml = "Size",
+	heat_xml = "Heat",
+	opacity_xml = "Opacity",
+	riseVelocity_xml = "RiseVelocity",
+	Health_XML = "Health",
+	ScaleFactor = function(o) return o:GetScale() end,
+	LevelOfDetail = "LevelOfDetail",
+}
+
 local function attributesBlob(obj)
 	local ok, attrs = pcall(obj.GetAttributes, obj)
 	if not ok or next(attrs) == nil then return nil end
@@ -625,6 +645,25 @@ local function saveinstance(target, options, extra)
 		if p.name == "InitialSize" then
 			local ok, v = pcall(function() return obj.MeshSize end)
 			if ok and typeof(v) == "Vector3" then return true, v end
+		end
+		-- no executor: hidden serialized names read back through their public twin
+		-- (size → Size, Color3uint8 → Color, ...). This is what kept every part grey and default-sized.
+		if p.hidden then
+			local twin = SERIAL_TWIN[p.name]
+			if type(twin) == "function" then
+				local ok, v = pcall(twin, obj)
+				if ok and v ~= nil then return true, v end
+			else
+				local guesses = { twin }
+				local stripped = p.name:gsub("_[xX][mM][lL]$", ""):gsub("_%d+$", "")
+				table.insert(guesses, stripped:sub(1, 1):upper() .. stripped:sub(2))
+				for _, g in guesses do
+					if g and g ~= p.name then
+						local ok, v = pcall(function() return obj[g] end)
+						if ok and v ~= nil then return true, v end
+					end
+				end
+			end
 		end
 		return false
 	end
