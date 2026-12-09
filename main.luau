@@ -1,3 +1,5 @@
+--!native
+--!optimize 2
 --[[
 	kUSI (kAPI Universal Save Instance) — kAPI's take on UniversalSynSaveInstance.
 ]]
