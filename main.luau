@@ -5,7 +5,7 @@
 ]]
 
 --------------------------------------------------------------- globals → locals
--- every executor global is looked up ONCE, by any of its common names, type-checked,
+-- every global is looked up ONCE, by any of its common names, type-checked,
 -- with a fallback when it's missing
 local genv = (typeof(getgenv) == "function" and getgenv()) or getfenv(0)
 local function exists(names, kind, fallback)
