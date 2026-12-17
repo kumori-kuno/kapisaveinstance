@@ -5,7 +5,7 @@
 ]]
 
 --------------------------------------------------------------- globals → locals
--- every global is looked up ONCE, by any of its common names, type-checked,
+-- every executor global is looked up ONCE, by any of its common names, type-checked,
 -- with a fallback when it's missing
 local genv = (typeof(getgenv) == "function" and getgenv()) or getfenv(0)
 local function exists(names, kind, fallback)
@@ -173,6 +173,9 @@ local DEFAULTS = {
 	-- terrain: the real SmoothGrid when the executor can read it, otherwise a rebuild module
 	SaveTerrain = true, TerrainBackup = "auto", -- "auto" | "always" | "never"
 	TerrainMinY = -2048, TerrainMaxY = 2048, -- height range the backup looks in (X/Z is found automatically)
+	-- Binary = true: a binary .rbxm / .rbxl instead of XML (left out: a FilePath ending in .rbxm / .rbxl turns it on)
+	-- Compress: LZ4 chunks in binary files (false stores them as-is, Studio loads both)
+	Binary = nil, Compress = true,
 }
 
 --------------------------------------------------------------- API dump (cached between calls)
@@ -498,6 +501,475 @@ local function attributesBlob(obj)
 end
 
 
+---------------------------------------------------------------- binary .rbxm writer
+-- The same layout Studio writes: header, META, SSTR, one INST per class, one PROP per
+-- class + property, PRNT, END. Chunks are LZ4 block compressed when that makes them
+-- smaller (Compress = false stores every chunk as-is, which Studio also loads).
+-- Values come in already normalized (plain numbers / tables, see encodeBin in the saver),
+-- so nothing here touches Roblox datatypes.
+local RBXM = {}
+do
+	------------------------------------------------ byte writer (little-endian, growable)
+	local Writer = {}
+	Writer.__index = Writer
+	local function newWriter(size)
+		return setmetatable({ b = buffer.create(size or 64), n = 0 }, Writer)
+	end
+	function Writer:need(k)
+		local len = buffer.len(self.b)
+		if self.n + k > len then
+			local nb = buffer.create(math.max(len * 2, self.n + k))
+			buffer.copy(nb, 0, self.b, 0, self.n)
+			self.b = nb
+		end
+	end
+	function Writer:u8(v) self:need(1) buffer.writeu8(self.b, self.n, v) self.n += 1 end
+	function Writer:u16(v) self:need(2) buffer.writeu16(self.b, self.n, v) self.n += 2 end
+	function Writer:i16(v) self:need(2) buffer.writei16(self.b, self.n, v) self.n += 2 end
+	function Writer:u32(v) self:need(4) buffer.writeu32(self.b, self.n, v) self.n += 4 end
+	function Writer:f32(v) self:need(4) buffer.writef32(self.b, self.n, v) self.n += 4 end
+	function Writer:f64(v) self:need(8) buffer.writef64(self.b, self.n, v) self.n += 8 end
+	function Writer:raw(s) self:need(#s) buffer.writestring(self.b, self.n, s) self.n += #s end
+	function Writer:str(s) self:u32(#s) self:raw(s) end
+	function Writer:tostring() return buffer.readstring(self.b, 0, self.n) end
+
+	------------------------------------------------ number transforms
+	local scratch = buffer.create(4)
+	-- Roblox float format: IEEE bits rotated left by one (sign bit last)
+	local function rotF32(x)
+		buffer.writef32(scratch, 0, x)
+		return bit32.lrotate(buffer.readu32(scratch, 0), 1)
+	end
+	local function toInt32(n)
+		if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then return 0 end
+		n = math.floor(n) % 4294967296
+		if n >= 2147483648 then n -= 4294967296 end
+		return n
+	end
+	local function zigzag32(n)
+		n = toInt32(n)
+		if n >= 0 then return n * 2 end
+		return -n * 2 - 1
+	end
+	-- byte j of word i goes to j * count + i, each word big-endian
+	function Writer:interleave32(words)
+		local c = #words
+		self:need(c * 4)
+		local b, base = self.b, self.n
+		for i = 1, c do
+			local w, at = words[i], base + i - 1
+			buffer.writeu8(b, at, bit32.rshift(w, 24))
+			buffer.writeu8(b, at + c, bit32.band(bit32.rshift(w, 16), 255))
+			buffer.writeu8(b, at + 2 * c, bit32.band(bit32.rshift(w, 8), 255))
+			buffer.writeu8(b, at + 3 * c, bit32.band(w, 255))
+		end
+		self.n += c * 4
+	end
+	function Writer:ints(list) -- zig-zag int32
+		local words = table.create(#list)
+		for i, v in list do words[i] = zigzag32(v) end
+		self:interleave32(words)
+	end
+	function Writer:uints(list)
+		local words = table.create(#list)
+		for i, v in list do words[i] = toInt32(v) % 4294967296 end
+		self:interleave32(words)
+	end
+	function Writer:floats(list)
+		local words = table.create(#list)
+		for i, v in list do words[i] = rotF32(v) end
+		self:interleave32(words)
+	end
+	function Writer:refs(list) -- delta encoded, then zig-zag
+		local words, last = table.create(#list), 0
+		for i, r in list do words[i] = zigzag32(r - last) last = r end
+		self:interleave32(words)
+	end
+	function Writer:int64s(list)
+		local c = #list
+		self:need(c * 8)
+		local b, base = self.b, self.n
+		for i = 1, c do
+			local n = list[i]
+			if type(n) ~= "number" or n ~= n then n = 0 end
+			n = math.clamp(math.floor(n), -2 ^ 52, 2 ^ 52)
+			local z = n >= 0 and n * 2 or -n * 2 - 1
+			local hi, lo = z // 4294967296, z % 4294967296
+			local at = base + i - 1
+			buffer.writeu8(b, at, bit32.rshift(hi, 24))
+			buffer.writeu8(b, at + c, bit32.band(bit32.rshift(hi, 16), 255))
+			buffer.writeu8(b, at + 2 * c, bit32.band(bit32.rshift(hi, 8), 255))
+			buffer.writeu8(b, at + 3 * c, bit32.band(hi, 255))
+			buffer.writeu8(b, at + 4 * c, bit32.rshift(lo, 24))
+			buffer.writeu8(b, at + 5 * c, bit32.band(bit32.rshift(lo, 16), 255))
+			buffer.writeu8(b, at + 6 * c, bit32.band(bit32.rshift(lo, 8), 255))
+			buffer.writeu8(b, at + 7 * c, bit32.band(lo, 255))
+		end
+		self.n += c * 8
+	end
+
+	------------------------------------------------ MD5 (SSTR keys)
+	local MD5_K, MD5_S = {}, {
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+	}
+	for i = 0, 63 do MD5_K[i] = math.floor(math.abs(math.sin(i + 1)) * 4294967296) end
+	local function md5(msg)
+		local len = #msg
+		local padded = msg .. "\128" .. string.rep("\0", (55 - len) % 64) .. string.pack("<I4I4", (len * 8) % 4294967296, (len * 8) // 4294967296)
+		local b = buffer.fromstring(padded)
+		local a0, b0, c0, d0 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+		local band, bor, bxor, bnot, lrot = bit32.band, bit32.bor, bit32.bxor, bit32.bnot, bit32.lrotate
+		local M = table.create(16)
+		for chunk = 0, #padded - 1, 64 do
+			for j = 0, 15 do M[j] = buffer.readu32(b, chunk + j * 4) end
+			local A, B, C, D = a0, b0, c0, d0
+			for i = 0, 63 do
+				local F, g
+				if i < 16 then F, g = bor(band(B, C), band(bnot(B), D)), i
+				elseif i < 32 then F, g = bor(band(D, B), band(bnot(D), C)), (5 * i + 1) % 16
+				elseif i < 48 then F, g = bxor(B, C, D), (3 * i + 5) % 16
+				else F, g = bxor(C, bor(B, bnot(D))), (7 * i) % 16 end
+				F = (F + A + MD5_K[i] + M[g]) % 4294967296
+				A, D, C = D, C, B
+				B = (B + lrot(F, MD5_S[i + 1])) % 4294967296
+			end
+			a0, b0, c0, d0 = (a0 + A) % 4294967296, (b0 + B) % 4294967296, (c0 + C) % 4294967296, (d0 + D) % 4294967296
+		end
+		return string.pack("<I4I4I4I4", a0, b0, c0, d0)
+	end
+	RBXM.md5 = md5
+
+	------------------------------------------------ LZ4 block compressor (greedy, hash of 4 bytes)
+	local HT = buffer.create(65536 * 4) -- position + 1 of the last time each hash was seen (shared, cleared per chunk)
+	local function lz4(src)
+		local n = #src
+		if n < 16 then return nil end
+		local inb = buffer.fromstring(src)
+		local out = buffer.create(n + n // 255 + 16)
+		local o = 0
+		-- small chunks get a small table: clearing 256 KB for every 40-byte PROP chunk would cost more than compressing
+		local hbits = math.clamp(math.ceil(math.log(n, 2)), 8, 16)
+		local ht, hshift = HT, 32 - hbits
+		buffer.fill(ht, 0, 0, (2 ^ hbits) * 4)
+		local anchor, i = 0, 0
+		local mflimit, matchEnd = n - 12, n - 5 -- the last 5 bytes are always literals
+		local readu32, readu8 = buffer.readu32, buffer.readu8
+		local function lengthBytes(len)
+			while len >= 255 do buffer.writeu8(out, o, 255) o += 1 len -= 255 end
+			buffer.writeu8(out, o, len) o += 1
+		end
+		while i < mflimit do
+			local seq = readu32(inb, i)
+			local h = bit32.rshift((seq * 2654435761) % 4294967296, hshift)
+			local ref = readu32(ht, h * 4) - 1
+			buffer.writeu32(ht, h * 4, i + 1)
+			if ref >= 0 and i - ref <= 65535 and readu32(inb, ref) == seq then
+				local mlen = 4
+				while i + mlen + 4 <= matchEnd and readu32(inb, ref + mlen) == readu32(inb, i + mlen) do mlen += 4 end
+				while i + mlen < matchEnd and readu8(inb, ref + mlen) == readu8(inb, i + mlen) do mlen += 1 end
+				local lit, ml = i - anchor, mlen - 4
+				buffer.writeu8(out, o, math.min(lit, 15) * 16 + math.min(ml, 15))
+				o += 1
+				if lit >= 15 then lengthBytes(lit - 15) end
+				if lit > 0 then buffer.copy(out, o, inb, anchor, lit) o += lit end
+				buffer.writeu16(out, o, i - ref)
+				o += 2
+				if ml >= 15 then lengthBytes(ml - 15) end
+				i += mlen
+				anchor = i
+			else
+				-- skip faster through data that doesn't compress
+				i += 1 + bit32.rshift(i - anchor, 6)
+			end
+		end
+		local lit = n - anchor
+		if o + lit + lit // 255 + 2 >= n then return nil end -- not worth it
+		buffer.writeu8(out, o, math.min(lit, 15) * 16)
+		o += 1
+		if lit >= 15 then lengthBytes(lit - 15) end
+		buffer.copy(out, o, inb, anchor, lit)
+		o += lit
+		return buffer.readstring(out, 0, o)
+	end
+	RBXM.lz4 = lz4
+
+	------------------------------------------------ column encoders (type id → writer)
+	-- the 24 axis-aligned rotations Studio stores as one byte (row-major R00..R22)
+	local CFRAME_IDS = {
+		[0x02] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, [0x03] = { 1, 0, 0, 0, 0, -1, 0, 1, 0 },
+		[0x05] = { 1, 0, 0, 0, -1, 0, 0, 0, -1 }, [0x06] = { 1, 0, 0, 0, 0, 1, 0, -1, 0 },
+		[0x07] = { 0, 1, 0, 1, 0, 0, 0, 0, -1 }, [0x09] = { 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+		[0x0A] = { 0, -1, 0, 1, 0, 0, 0, 0, 1 }, [0x0C] = { 0, 0, -1, 1, 0, 0, 0, -1, 0 },
+		[0x0D] = { 0, 1, 0, 0, 0, 1, 1, 0, 0 }, [0x0E] = { 0, 0, -1, 0, 1, 0, 1, 0, 0 },
+		[0x10] = { 0, -1, 0, 0, 0, -1, 1, 0, 0 }, [0x11] = { 0, 0, 1, 0, -1, 0, 1, 0, 0 },
+		[0x14] = { -1, 0, 0, 0, 1, 0, 0, 0, -1 }, [0x15] = { -1, 0, 0, 0, 0, 1, 0, 1, 0 },
+		[0x17] = { -1, 0, 0, 0, -1, 0, 0, 0, 1 }, [0x18] = { -1, 0, 0, 0, 0, -1, 0, -1, 0 },
+		[0x19] = { 0, 1, 0, -1, 0, 0, 0, 0, 1 }, [0x1B] = { 0, 0, -1, -1, 0, 0, 0, 1, 0 },
+		[0x1C] = { 0, -1, 0, -1, 0, 0, 0, 0, -1 }, [0x1E] = { 0, 0, 1, -1, 0, 0, 0, -1, 0 },
+		[0x1F] = { 0, 1, 0, 0, 0, -1, -1, 0, 0 }, [0x20] = { 0, 0, 1, 0, 1, 0, -1, 0, 0 },
+		[0x22] = { 0, -1, 0, 0, 0, 1, -1, 0, 0 }, [0x23] = { 0, 0, -1, 0, -1, 0, -1, 0, 0 },
+	}
+	local ROTATION_ID = {}
+	for id, m in CFRAME_IDS do ROTATION_ID[table.concat(m, ",")] = id end
+	local function rotationId(c)
+		local key = table.create(9)
+		for k = 4, 12 do
+			local x = c[k]
+			if math.abs(x) < 1e-6 then key[k - 3] = 0
+			elseif math.abs(x - 1) < 1e-6 then key[k - 3] = 1
+			elseif math.abs(x + 1) < 1e-6 then key[k - 3] = -1
+			else return nil end
+		end
+		return ROTATION_ID[table.concat(key, ",")]
+	end
+	local function column(values, k)
+		local out = table.create(#values)
+		for i, v in values do out[i] = v[k] end
+		return out
+	end
+	local function writeCFrames(w, values) -- each value: the 12 GetComponents numbers
+		for _, c in values do
+			local id = rotationId(c)
+			if id then w:u8(id)
+			else
+				w:u8(0)
+				for k = 4, 12 do w:f32(c[k]) end
+			end
+		end
+		w:floats(column(values, 1))
+		w:floats(column(values, 2))
+		w:floats(column(values, 3))
+	end
+	local IDENTITY = { 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 }
+
+	local ENCODERS = {
+		[0x01] = function(w, v) for _, s in v do w:str(s) end end, -- string / ProtectedString / BinaryString / ContentId
+		[0x02] = function(w, v) for _, b in v do w:u8(b and 1 or 0) end end,
+		[0x03] = function(w, v) w:ints(v) end,
+		[0x04] = function(w, v) w:floats(v) end,
+		[0x05] = function(w, v) for _, x in v do w:f64(x) end end,
+		[0x06] = function(w, v) w:floats(column(v, 1)) w:ints(column(v, 2)) end, -- UDim {scale, offset}
+		[0x07] = function(w, v) -- UDim2 {xs, xo, ys, yo}
+			w:floats(column(v, 1)) w:floats(column(v, 3)) w:ints(column(v, 2)) w:ints(column(v, 4))
+		end,
+		[0x08] = function(w, v) for _, r in v do for k = 1, 6 do w:f32(r[k]) end end end, -- Ray
+		[0x09] = function(w, v) for _, x in v do w:u8(x) end end, -- Faces bits
+		[0x0A] = function(w, v) for _, x in v do w:u8(x) end end, -- Axes bits
+		[0x0B] = function(w, v) w:uints(v) end, -- BrickColor number
+		[0x0C] = function(w, v) w:floats(column(v, 1)) w:floats(column(v, 2)) w:floats(column(v, 3)) end, -- Color3
+		[0x0D] = function(w, v) w:floats(column(v, 1)) w:floats(column(v, 2)) end, -- Vector2
+		[0x0E] = function(w, v) w:floats(column(v, 1)) w:floats(column(v, 2)) w:floats(column(v, 3)) end, -- Vector3
+		[0x10] = writeCFrames,
+		[0x12] = function(w, v) w:uints(v) end, -- Enum value
+		[0x13] = function(w, v) w:refs(v) end,
+		[0x14] = function(w, v) for _, x in v do w:i16(x[1]) w:i16(x[2]) w:i16(x[3]) end end, -- Vector3int16
+		[0x15] = function(w, v) -- NumberSequence {{time, value, envelope}}
+			for _, seq in v do
+				w:u32(#seq)
+				for _, k in seq do w:f32(k[1]) w:f32(k[2]) w:f32(k[3]) end
+			end
+		end,
+		[0x16] = function(w, v) -- ColorSequence {{time, r, g, b}}
+			for _, seq in v do
+				w:u32(#seq)
+				for _, k in seq do w:f32(k[1]) w:f32(k[2]) w:f32(k[3]) w:f32(k[4]) w:f32(0) end
+			end
+		end,
+		[0x17] = function(w, v) for _, r in v do w:f32(r[1]) w:f32(r[2]) end end, -- NumberRange
+		[0x18] = function(w, v) for k = 1, 4 do w:floats(column(v, k)) end end, -- Rect {minX, minY, maxX, maxY}
+		[0x19] = function(w, v) -- PhysicalProperties: false = default, else {d, f, e, fw, ew, absorption?}
+			for _, p in v do
+				if not p then w:u8(0)
+				else
+					w:u8(p[6] and 3 or 1)
+					for k = 1, p[6] and 6 or 5 do w:f32(p[k]) end
+				end
+			end
+		end,
+		[0x1A] = function(w, v) -- Color3uint8: all R, then all G, then all B
+			for k = 1, 3 do for _, c in v do w:u8(c[k]) end end
+		end,
+		[0x1B] = function(w, v) w:int64s(v) end,
+		[0x1C] = function(w, v, ctx) -- SharedString: index into SSTR
+			local idx = table.create(#v)
+			for i, s in v do
+				local at = ctx.sstrIndex[s]
+				if not at then
+					table.insert(ctx.sstr, s)
+					at = #ctx.sstr - 1
+					ctx.sstrIndex[s] = at
+				end
+				idx[i] = at
+			end
+			w:uints(idx)
+		end,
+		[0x1E] = function(w, v) -- OptionalCoordinateFrame: false = empty
+			local frames, flags = table.create(#v), table.create(#v)
+			for i, c in v do frames[i] = c or IDENTITY flags[i] = c and true or false end
+			w:u8(0x10)
+			writeCFrames(w, frames)
+			w:u8(0x02)
+			for _, f in flags do w:u8(f and 1 or 0) end
+		end,
+		[0x20] = function(w, v) -- Font {family, weight, style}
+			for _, f in v do w:str(f[1]) w:u16(f[2]) w:u8(f[3]) w:str("") end
+		end,
+		[0x22] = function(w, v) -- Content {kind, uri | referent}: 0 none, 1 uri, 2 object
+			local kinds, uris, objs = table.create(#v), {}, {}
+			for i, c in v do
+				kinds[i] = c[1]
+				if c[1] == 1 then table.insert(uris, c[2]) elseif c[1] == 2 then table.insert(objs, c[2]) end
+			end
+			w:ints(kinds)
+			w:u32(#uris)
+			for _, s in uris do w:str(s) end
+			w:u32(#objs)
+			w:refs(objs)
+			w:u32(0) -- external objects
+		end,
+	}
+	RBXM.supported = ENCODERS
+
+	-- value used when an instance has no value for a column its class has
+	local ZERO = {
+		[0x01] = "", [0x02] = false, [0x03] = 0, [0x04] = 0, [0x05] = 0, [0x06] = { 0, 0 }, [0x07] = { 0, 0, 0, 0 },
+		[0x08] = { 0, 0, 0, 0, 0, 0 }, [0x09] = 0, [0x0A] = 0, [0x0B] = 194, [0x0C] = { 0, 0, 0 }, [0x0D] = { 0, 0 },
+		[0x0E] = { 0, 0, 0 }, [0x10] = IDENTITY, [0x12] = 0, [0x13] = -1, [0x14] = { 0, 0, 0 },
+		[0x15] = { { 0, 0, 0 }, { 1, 0, 0 } }, [0x16] = { { 0, 0, 0, 0 }, { 1, 0, 0, 0 } }, [0x17] = { 0, 0 },
+		[0x18] = { 0, 0, 0, 0 }, [0x19] = false, [0x1A] = { 0, 0, 0 }, [0x1B] = 0, [0x1C] = "", [0x1E] = false,
+		[0x20] = { "rbxasset://fonts/families/SourceSansPro.json", 400, 0 }, [0x22] = { 0 },
+	}
+
+	------------------------------------------------ file
+	local function chunk(name, data, compress)
+		if compress and name ~= "END\0" then
+			local packed = lz4(data)
+			if packed and #packed < #data then
+				return name .. string.pack("<I4I4I4", #packed, #data, 0) .. packed
+			end
+		end
+		return name .. string.pack("<I4I4I4", 0, #data, 0) .. data
+	end
+
+	-- nodes: { class, ref (0-based, unique), parent (ref or -1), service, props = { [name] = { id, value, p } } }
+	-- opts: compress, default(className, propName, typeId, p) → value?, yield(), meta = { [k] = v }
+	-- returns the file bytes, plus a report { classes, instances, columns, dropped }
+	function RBXM.build(nodes, opts)
+		opts = opts or {}
+		local yield = opts.yield or function() end
+		local byClass, classNames = {}, {}
+		local defined = {}
+		local dropped = 0
+		for _, node in nodes do
+			defined[node.ref] = true
+			local cls = byClass[node.class]
+			if not cls then
+				cls = { name = node.class, nodes = {}, columns = {}, service = false }
+				byClass[node.class] = cls
+				table.insert(classNames, node.class)
+			end
+			table.insert(cls.nodes, node)
+			if node.service then cls.service = true end
+			for name, e in node.props do
+				local col = cls.columns[name]
+				if not col then
+					if ENCODERS[e.id] then cls.columns[name] = { id = e.id, p = e.p } end
+				elseif col.id ~= e.id then
+					dropped += 1 -- same property, another type: the first type seen wins
+				end
+			end
+		end
+		table.sort(classNames)
+
+		local ctx = { sstr = {}, sstrIndex = {} }
+		local inst, props = {}, {}
+		local columnCount, work = 0, 0
+		for classId, className in classNames do
+			classId -= 1
+			local cls = byClass[className]
+			local count = #cls.nodes
+			local w = newWriter(32 + count * 5)
+			w:u32(classId)
+			w:str(className)
+			w:u8(cls.service and 1 or 0)
+			w:u32(count)
+			w:refs(column(cls.nodes, "ref"))
+			if cls.service then for _, node in cls.nodes do w:u8(node.service and 1 or 0) end end
+			table.insert(inst, chunk("INST", w:tostring(), opts.compress))
+
+			local names = {}
+			for name in cls.columns do table.insert(names, name) end
+			table.sort(names)
+			for _, name in names do
+				local col = cls.columns[name]
+				local values = table.create(count)
+				local fallback -- looked up once per column, only if some instance needs it
+				for i, node in cls.nodes do
+					local e = node.props[name]
+					local v
+					if e and e.id == col.id then v = e.value
+					else
+						if fallback == nil then
+							fallback = opts.default and opts.default(className, name, col.id, col.p)
+							if fallback == nil then fallback = ZERO[col.id] end
+						end
+						v = fallback
+					end
+					if col.id == 0x13 and not defined[v] then v = -1 end
+					if col.id == 0x22 and v[1] == 2 and not defined[v[2]] then v = ZERO[0x22] end
+					values[i] = v
+				end
+				local pw = newWriter(64 + count * 4)
+				pw:u32(classId)
+				pw:str(name)
+				pw:u8(col.id)
+				ENCODERS[col.id](pw, values, ctx)
+				table.insert(props, chunk("PROP", pw:tostring(), opts.compress))
+				columnCount += 1
+				work += count
+				if work > 20000 then work = 0 yield() end
+			end
+		end
+
+		-- parents (pre-order: a parent is always listed before its children)
+		local pw = newWriter(16 + #nodes * 8)
+		pw:u8(0)
+		pw:u32(#nodes)
+		pw:refs(column(nodes, "ref"))
+		local parents = table.create(#nodes)
+		for i, node in nodes do parents[i] = defined[node.parent] and node.parent or -1 end
+		pw:refs(parents)
+
+		local meta = newWriter(64)
+		local metaKeys = {}
+		for k in opts.meta or { ExplicitAutoJoints = "true" } do table.insert(metaKeys, k) end
+		table.sort(metaKeys)
+		meta:u32(#metaKeys)
+		for _, k in metaKeys do meta:str(k) meta:str(tostring((opts.meta or { ExplicitAutoJoints = "true" })[k])) end
+
+		local parts = {
+			"<roblox!\137\255\13\10\26\10" .. string.pack("<I2i4i4", 0, #classNames, #nodes) .. string.rep("\0", 8),
+			chunk("META", meta:tostring(), opts.compress),
+		}
+		if #ctx.sstr > 0 then
+			local sw = newWriter(64)
+			sw:u32(0)
+			sw:u32(#ctx.sstr)
+			for _, s in ctx.sstr do sw:raw(md5(s)) sw:str(s) end
+			table.insert(parts, chunk("SSTR", sw:tostring(), opts.compress))
+		end
+		for _, c in inst do table.insert(parts, c) end
+		for _, c in props do table.insert(parts, c) end
+		table.insert(parts, chunk("PRNT", pw:tostring(), opts.compress))
+		table.insert(parts, chunk("END\0", "</roblox>", false))
+		return table.concat(parts), { classes = #classNames, instances = #nodes, columns = columnCount, dropped = dropped, shared = #ctx.sstr }
+	end
+end
+
+
 --------------------------------------------------------------- status label
 local function makeStatus(enabled)
 	if not enabled then return function() end, function() end end
@@ -648,8 +1120,10 @@ local OPTION_ALIASES = {
 	copytoclipboard = { "CopyToClipboard" },
 	saveterrain = { "SaveTerrain" }, terrainbackup = { "TerrainBackup" },
 	terrainminy = { "TerrainMinY" }, terrainmaxy = { "TerrainMaxY" },
+	binary = { "Binary" }, rbxm = { "Binary" }, binaryformat = { "Binary" }, savebinary = { "Binary" }, xml = { "Binary", true },
+	compress = { "Compress" }, compression = { "Compress" }, lz4 = { "Compress" }, disablecompression = { "Compress", true },
 	-- accepted so scripts written for other savers don't break; nothing to do here
-	disablecompression = { false }, decompileroptions = { false }, antiidle = { false },
+	decompileroptions = { false }, antiidle = { false },
 	safemode = { false }, shutdownwhendone = { false }, timeout = { false }, decompiletimeout = { false },
 	avoidfilenamecollision = { false }, alternativewritefile = { false }, ignoredefaultproperties = { false },
 	ignorespecialproperties = { false }, ignoresharedstrings = { false }, sharedstringoverwrite = { false },
@@ -715,6 +1189,16 @@ local function saveinstance(target, options, extra)
 	local decompileIgnore = {}
 	for _, v in OPTIONS.DecompileIgnore do decompileIgnore[v] = true end
 	local scriptsOnly = OPTIONS.mode == "scripts"
+	-- binary file? Binary = true / false wins; left out, a FilePath ending in .rbxm / .rbxl asks for one
+	local BINARY = OPTIONS.Binary
+	if type(BINARY) == "string" then
+		local b = BINARY:lower()
+		BINARY = b == "true" or b == "binary" or b == "rbxm" or b == "rbxl"
+	end
+	if BINARY == nil then
+		BINARY = type(OPTIONS.FilePath) == "string" and OPTIONS.FilePath:lower():match("%.rbx[ml]$") ~= nil
+	end
+	BINARY = BINARY and true or false
 
 	------------------------------------------------ reading
 	local function read(obj, p)
@@ -808,6 +1292,7 @@ local function saveinstance(target, options, extra)
 
 	------------------------------------------------ pass 1: referents
 	local refs, count = {}, 0
+	local refIndex = {} -- binary referents: 0, 1, 2, ... in the order instances were found
 	local playerChars = {}
 	if OPTIONS.RemovePlayerCharacters then
 		for _, plr in Players:GetPlayers() do if plr.Character then playerChars[plr.Character] = true end end
@@ -844,6 +1329,7 @@ local function saveinstance(target, options, extra)
 	local function collect(obj, isRoot)
 		if refs[obj] or not include(obj, isRoot) then return end
 		refs[obj] = "RBX" .. HttpService:GenerateGUID(false):gsub("-", "")
+		refIndex[obj] = count
 		count += 1
 		if count % 1000 == 0 then status(("found %d instances"):format(count)) task.wait() end
 		for _, child in obj:GetChildren() do collect(child, false) end
@@ -898,7 +1384,9 @@ local function saveinstance(target, options, extra)
 	local skipped = {}
 	local leftOut = {}
 	local currentObj
+	local quiet = false -- reading a class's defaults for the binary writer: nothing counts as left out
 	local function skip(vt)
+		if quiet then return nil end
 		skipped[vt] = (skipped[vt] or 0) + 1
 		return nil
 	end
@@ -1002,7 +1490,111 @@ local function saveinstance(target, options, extra)
 		
 	end
 
-	local out = { '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">', "<External>null</External><External>nil</External>" }
+	-- binary twin of encode: (type id, plain value) for RBXM.build, nil when the value can't be stored
+	local function encodeBin(p, v)
+		local vt = p.vt
+		if p.cat == "Enum" then
+			if typeof(v) ~= "EnumItem" then return skip(vt) end
+			return 0x12, v.Value
+		elseif p.cat == "Class" then
+			return 0x13, typeof(v) == "Instance" and refIndex[v] or -1
+		end
+		local t = typeof(v)
+		if vt == "bool" then return 0x02, v and true or false end
+		if vt == "int" or vt == "int64" then
+			if type(v) ~= "number" then return skip(vt) end
+			return vt == "int" and 0x03 or 0x1B, math.floor(v + 0.5)
+		end
+		if vt == "float" or vt == "double" then
+			if type(v) ~= "number" then return skip(vt) end
+			return vt == "float" and 0x04 or 0x05, v
+		end
+		if vt == "string" or vt == "ProtectedString" or vt == "BinaryString" or vt == "ContentId" then
+			-- raw bytes: binary files need no text cleaning
+			if type(v) ~= "string" then return skip(vt) end
+			return 0x01, v
+		end
+		if vt == "SharedString" then
+			if type(v) ~= "string" then return skip(vt) end
+			return 0x1C, v
+		end
+		if vt == "Content" then
+			if t == "string" then return 0x22, v == "" and { 0 } or { 1, v } end
+			if t ~= "Content" then return skip(vt) end
+			local okU, uri = pcall(function() return v.Uri end)
+			if okU and type(uri) == "string" and uri ~= "" then return 0x22, { 1, uri } end
+			-- Content.fromObject (EditableImage etc.) only lives in memory: saved as empty
+			return 0x22, { 0 }
+		end
+		if vt == "Vector3" and t == "Vector3" then return 0x0E, { v.X, v.Y, v.Z } end
+		if vt == "Vector2" and t == "Vector2" then return 0x0D, { v.X, v.Y } end
+		if vt == "Vector3int16" and t == "Vector3int16" then return 0x14, { v.X, v.Y, v.Z } end
+		if vt == "CFrame" or vt == "OptionalCoordinateFrame" then
+			if vt == "OptionalCoordinateFrame" and v == nil then return 0x1E, false end
+			if t ~= "CFrame" then return skip(vt) end
+			return vt == "CFrame" and 0x10 or 0x1E, { v:GetComponents() }
+		end
+		if vt == "Color3uint8" and t == "Color3" then
+			return 0x1A, { math.clamp(math.floor(v.R * 255 + 0.5), 0, 255), math.clamp(math.floor(v.G * 255 + 0.5), 0, 255), math.clamp(math.floor(v.B * 255 + 0.5), 0, 255) }
+		end
+		if vt == "Color3" and t == "Color3" then return 0x0C, { v.R, v.G, v.B } end
+		if vt == "BrickColor" and t == "BrickColor" then return 0x0B, v.Number end
+		if vt == "UDim" and t == "UDim" then return 0x06, { v.Scale, v.Offset } end
+		if vt == "UDim2" and t == "UDim2" then return 0x07, { v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset } end
+		if vt == "NumberRange" and t == "NumberRange" then return 0x17, { v.Min, v.Max } end
+		if vt == "NumberSequence" and t == "NumberSequence" then
+			local rows = {}
+			for _, k in v.Keypoints do table.insert(rows, { k.Time, k.Value, k.Envelope }) end
+			return 0x15, rows
+		end
+		if vt == "ColorSequence" and t == "ColorSequence" then
+			local rows = {}
+			for _, k in v.Keypoints do table.insert(rows, { k.Time, k.Value.R, k.Value.G, k.Value.B }) end
+			return 0x16, rows
+		end
+		if vt == "Rect" and t == "Rect" then return 0x18, { v.Min.X, v.Min.Y, v.Max.X, v.Max.Y } end
+		if vt == "Faces" and t == "Faces" then
+			local bits = 0
+			for i, f in { "Right", "Top", "Back", "Left", "Bottom", "Front" } do if v[f] then bits += 2 ^ (i - 1) end end
+			return 0x09, bits
+		end
+		if vt == "Axes" and t == "Axes" then return 0x0A, (v.X and 1 or 0) + (v.Y and 2 or 0) + (v.Z and 4 or 0) end
+		if vt == "Ray" and t == "Ray" then
+			return 0x08, { v.Origin.X, v.Origin.Y, v.Origin.Z, v.Direction.X, v.Direction.Y, v.Direction.Z }
+		end
+		if vt == "PhysicalProperties" then
+			if v == nil then return 0x19, false end
+			if t ~= "PhysicalProperties" then return skip(vt) end
+			local okA, aa = pcall(function() return v.AcousticAbsorption end)
+			return 0x19, { v.Density, v.Friction, v.Elasticity, v.FrictionWeight, v.ElasticityWeight, okA and type(aa) == "number" and aa or nil }
+		end
+		if vt == "Font" and t == "Font" then return 0x20, { v.Family, v.Weight.Value, v.Style.Value } end
+		return skip(vt)
+	end
+	-- binary columns need a value for every instance of a class: when one instance has no value,
+	-- the class's real default is read from a fresh instance (else RBXM's zero value is used)
+	local probes = {}
+	local function binDefault(className, _, typeId, p)
+		if not p then return nil end
+		local probe = probes[className]
+		if probe == nil then
+			local ok, inst = pcall(Instance.new, className)
+			probe = ok and inst or false
+			probes[className] = probe
+		end
+		if not probe then return nil end
+		quiet = true
+		local value
+		local okR, has, v = pcall(read, probe, p)
+		if okR and has then
+			local okE, id, enc = pcall(encodeBin, p, v)
+			if okE and id == typeId then value = enc end
+		end
+		quiet = false
+		return value
+	end
+
+	local out = BINARY and {} or { '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">', "<External>null</External><External>nil</External>" }
 	local written, props = 0, 0
 
 	------------------------------------------------ terrain
@@ -1021,7 +1613,7 @@ local function saveinstance(target, options, extra)
 		return table.concat(parts)
 	end
 	local terrainGridIsReal = false
-	local extraChildren = {} -- instance → extra <Item> text written inside it
+	local extraChildren = {} -- service class → kUSI's own items written inside it
 	local function readTerrainBlob(terrain, name)
 		if not gethiddenproperty then return nil end
 		local ok, v = pcall(gethiddenproperty, terrain, name)
@@ -1270,15 +1862,14 @@ return function()
 end
 ]==]
 
-	local function write(obj)
-		local ref = refs[obj]
-		if not ref then return end
-		written += 1
-		if written % OPTIONS.YieldEvery == 0 then
-			status(("saving %d / %d"):format(written, count))
-			task.wait()
-		end
-		table.insert(out, ('<Item class="%s" referent="%s"><Properties>'):format(obj.ClassName, ref))
+	-- every value one instance saves, in order, as { p, v, track }: the XML and binary writers share it
+	local BLOB = {}
+	local function blobProp(name)
+		BLOB[name] = BLOB[name] or { name = name, vt = "BinaryString", cat = "Primitive" }
+		return BLOB[name]
+	end
+	local function gather(obj)
+		local list = {}
 		local isScript = obj:IsA("LuaSourceContainer")
 		local isTerrain = obj:IsA("Terrain")
 		if isTerrain then
@@ -1286,12 +1877,12 @@ end
 			local grid = readTerrainBlob(obj, "SmoothGrid")
 			if grid then
 				terrainGridIsReal = true
-				table.insert(out, T("BinaryString", "SmoothGrid", base64(grid)))
+				table.insert(list, { p = blobProp("SmoothGrid"), v = grid })
 				local physics = readTerrainBlob(obj, "PhysicsGrid")
-				if physics then table.insert(out, T("BinaryString", "PhysicsGrid", base64(physics))) end
+				if physics then table.insert(list, { p = blobProp("PhysicsGrid"), v = physics }) end
 			end
 			local colors = readTerrainBlob(obj, "MaterialColors") or materialColorsBlob(obj)
-			if colors then table.insert(out, T("BinaryString", "MaterialColors", base64(colors))) end
+			if colors then table.insert(list, { p = blobProp("MaterialColors"), v = colors }) end
 		end
 		local writtenNames = {}
 		for _, p in propsOf(obj.ClassName) do
@@ -1306,17 +1897,7 @@ end
 				local blob = hiddenBinary(obj, obj.ClassName, p.name)
 				if blob then ok, v = true, blob else ok, v = read(obj, p) end
 			else ok, v = read(obj, p) end
-			if ok then
-				local okE, enc = pcall(encode, p, v)
-				if okE and enc then table.insert(out, enc) props += 1
-				else
-					if not okE then skip(p.vt .. "!") end
-					local key = obj.ClassName .. "." .. p.name
-					local e = leftOut[key]
-					if not e then e = { n = 0, want = p.vt, got = typeof(v) } leftOut[key] = e end
-					e.n += 1
-				end
-			end
+			if ok then table.insert(list, { p = p, v = v, track = true }) end
 		end
 		-- hidden properties the executor knows that this class's dump list doesn't have
 		if gethiddenproperties then
@@ -1326,28 +1907,103 @@ end
 				for name, value in extra do
 					local m = all[name]
 					if m and not writtenNames[name] and not ignoreProp[name] then
-						local okE, enc = pcall(encode, m, value)
-						if okE and enc then table.insert(out, enc) props += 1 end
+						table.insert(list, { p = m, v = value })
 					end
 				end
 			end
 		end
 		local tags = CollectionService:GetTags(obj)
-		if #tags > 0 then table.insert(out, T("BinaryString", "Tags", base64(table.concat(tags, "\0")))) end
+		if #tags > 0 then table.insert(list, { p = blobProp("Tags"), v = table.concat(tags, "\0") }) end
 		local okAt, attrs = pcall(attributesBlob, obj)
-		if okAt and attrs then table.insert(out, T("BinaryString", "AttributesSerialize", base64(attrs))) end
+		if okAt and attrs then table.insert(list, { p = blobProp("AttributesSerialize"), v = attrs }) end
+		return list
+	end
+	local function noteLeftOut(obj, e, okE)
+		if not okE then skip(e.p.vt .. "!") end
+		local key = obj.ClassName .. "." .. e.p.name
+		local entry = leftOut[key]
+		if not entry then entry = { n = 0, want = e.p.vt, got = typeof(e.v) } leftOut[key] = entry end
+		entry.n += 1
+	end
+	local function progress()
+		written += 1
+		if written % OPTIONS.YieldEvery == 0 then
+			status(("saving %d / %d"):format(written, count))
+			task.wait()
+		end
+	end
+
+	-- binary: every instance becomes a node; RBXM.build turns them into chunks at the end
+	local nodes = {}
+	local nextRef = count -- kUSI's own items (folders, README, terrain module) come after the real ones
+	local function newNode(className, parentRef, ref, service)
+		local node = { class = className, ref = ref, parent = parentRef, props = {}, service = service }
+		table.insert(nodes, node)
+		return node
+	end
+	local function putBin(node, p, v)
+		local okE, id, val = pcall(encodeBin, p, v)
+		if okE and id then
+			if not node.props[p.name] then props += 1 end
+			node.props[p.name] = { id = id, value = val, p = p }
+			return true
+		end
+		return false, okE
+	end
+
+	-- kUSI's own items (folders, README, terrain module, a stand-in service):
+	-- { className, props = { { name, valueType, value } }, children = { instances }, items = { more of these }, service }
+	local writeSpec
+	local function write(obj, parentRef)
+		local ref = refs[obj]
+		if not ref then return end
+		progress()
+		if BINARY then
+			local node = newNode(obj.ClassName, parentRef or -1, refIndex[obj], isPlace and parentRef == nil and isService(obj.ClassName))
+			for _, e in gather(obj) do
+				local ok, okE = putBin(node, e.p, e.v)
+				if not ok and e.track then noteLeftOut(obj, e, okE) end
+			end
+			for _, child in obj:GetChildren() do write(child, node.ref) end
+			if obj.Parent == game then
+				for _, extra in extraChildren[obj.ClassName] or {} do writeSpec(extra, node.ref) end
+				extraChildren[obj.ClassName] = nil
+			end
+			return
+		end
+		table.insert(out, ('<Item class="%s" referent="%s"><Properties>'):format(obj.ClassName, ref))
+		for _, e in gather(obj) do
+			local okE, enc = pcall(encode, e.p, e.v)
+			if okE and enc then table.insert(out, enc) props += 1
+			elseif e.track then noteLeftOut(obj, e, okE) end
+		end
 		table.insert(out, "</Properties>")
 		for _, child in obj:GetChildren() do write(child) end
 		-- keyed by class: a service can come back as a different reference than the one we looked up
 		if obj.Parent == game then
-			for _, extra in extraChildren[obj.ClassName] or {} do table.insert(out, extra) end
+			for _, extra in extraChildren[obj.ClassName] or {} do writeSpec(extra) end
 			extraChildren[obj.ClassName] = nil
 		end
 		table.insert(out, "</Item>")
 	end
-	local function folder(name, items)
-		table.insert(out, ('<Item class="Folder" referent="RBX%s"><Properties>%s</Properties>'):format(HttpService:GenerateGUID(false):gsub("-", ""), T("string", "Name", name)))
-		for _, obj in items do write(obj) end
+	writeSpec = function(spec, parentRef)
+		if BINARY then
+			local ref = nextRef
+			nextRef += 1
+			local node = newNode(spec.className, parentRef or -1, ref, spec.service == true and isPlace and parentRef == nil)
+			for _, pr in spec.props or {} do putBin(node, { name = pr[1], vt = pr[2], cat = "Primitive" }, pr[3]) end
+			for _, obj in spec.children or {} do write(obj, ref) end
+			for _, item in spec.items or {} do writeSpec(item, ref) end
+			return
+		end
+		table.insert(out, ('<Item class="%s" referent="RBX%s"><Properties>'):format(spec.className, HttpService:GenerateGUID(false):gsub("-", "")))
+		for _, pr in spec.props or {} do
+			local okE, enc = pcall(encode, { name = pr[1], vt = pr[2], cat = "Primitive" }, pr[3])
+			if okE and enc then table.insert(out, enc) end
+		end
+		table.insert(out, "</Properties>")
+		for _, obj in spec.children or {} do write(obj) end
+		for _, item in spec.items or {} do writeSpec(item) end
 		table.insert(out, "</Item>")
 	end
 	-- terrain backup module (when the real grid couldn't be read, or always if asked)
@@ -1361,9 +2017,9 @@ end
 			local encoded = base64big(blob)
 			local source = REBUILD_SOURCE:sub(1, at - 1) .. encoded .. REBUILD_SOURCE:sub(at + #"__KUSI_DATA__")
 			extraChildren.ReplicatedStorage = extraChildren.ReplicatedStorage or {}
-			local guid = (HttpService:GenerateGUID(false):gsub("-", ""))
-			table.insert(extraChildren.ReplicatedStorage, '<Item class="ModuleScript" referent="RBX' .. guid .. '"><Properties>'
-				.. T("string", "Name", "kUSI_Terrain") .. '<ProtectedString name="Source">' .. cdata(source) .. "</ProtectedString></Properties></Item>")
+			table.insert(extraChildren.ReplicatedStorage, { className = "ModuleScript", props = {
+				{ "Name", "string", "kUSI_Terrain" }, { "Source", "ProtectedString", source },
+			} })
 			terrainNote = ("terrain backup: %d chunks, %d filled voxels → run require(game.ReplicatedStorage.kUSI_Terrain)() in Studio"):format(chunkCount, cells)
 		elseif not okT then
 			warn("[kUSI] terrain backup failed: " .. tostring(blob))
@@ -1377,73 +2033,99 @@ end
 	for _, r in roots do write(r) end
 	for className, extras in extraChildren do
 		-- its service wasn't saved: give it one so the module still lands there
-		table.insert(out, ('<Item class="%s" referent="RBX%s"><Properties></Properties>'):format(className, HttpService:GenerateGUID(false):gsub("-", "")))
-		for _, extra in extras do table.insert(out, extra) end
-		table.insert(out, "</Item>")
+		writeSpec({ className = className, items = extras, service = true })
 	end
-	for _, f in extraFolders do folder(f.name, f.items) end
-
+	for _, f in extraFolders do writeSpec({ className = "Folder", props = { { "Name", "string", f.name } }, children = f.items }) end
 
 	if OPTIONS.ReadMe and isPlace then
 		local exec = select(1, pcall(identifyexecutor)) and identifyexecutor() or "Unknown"
-		table.insert(out, ('<Item class="Script" referent="RBX%s"><Properties>%s%s%s</Properties></Item>'):format(
-			HttpService:GenerateGUID(false):gsub("-", ""), T("string", "Name", "README"), T("bool", "Disabled", "true"),
-			T("ProtectedString", "Source", cdata(("--[[\n\tSaved with kUSI on %s\n\tPlace %d, %d instances\n\tScripts are decompiled: they may not match the originals.\n]]"):format(tostring(exec), game.PlaceId, count)))))
+		writeSpec({ className = "Script", props = {
+			{ "Name", "string", "README" }, { "Disabled", "bool", true },
+			{ "Source", "ProtectedString", ("--[[\n\tSaved with kUSI on %s\n\tPlace %d, %d instances\n\tScripts are decompiled: they may not match the originals.\n]]"):format(tostring(exec), game.PlaceId, count) },
+		} })
 	end
-	table.insert(out, "</roblox>")
-	local xml = table.concat(out)
-	table.clear(out) -- the pieces aren't needed anymore, let them go before the checks/upload
-	out = nil
 
-	------------------------------------------------ structure check
-	-- counted with find (no copies): gsub built two more full-size strings and ran Studio out of memory
-	-- CDATA (script sources) is skipped: real sources can contain "<Item " / "</Item>" as text,
-	-- which made a fine file look broken
-	local opens, closes = 0, 0
-	do
-		local at, len = 1, #xml
-		local nOpen = string.find(xml, "<Item ", 1, true)
-		local nClose = string.find(xml, "</Item>", 1, true)
-		local nData = string.find(xml, "<![CDATA[", 1, true)
-		while at <= len do
-			local best = math.min(nOpen or math.huge, nClose or math.huge, nData or math.huge)
-			if best == math.huge then break end
-			if best == nData then
-				local _, e = string.find(xml, CLOSE, nData + 9, true)
-				at = (e or len) + 1
-			elseif best == nOpen then
-				opens += 1
-				at = nOpen + 6
-			else
-				closes += 1
-				at = nClose + 7
-			end
-			-- refresh only the markers we've passed
-			if nOpen and nOpen < at then nOpen = string.find(xml, "<Item ", at, true) end
-			if nClose and nClose < at then nClose = string.find(xml, "</Item>", at, true) end
-			if nData and nData < at then nData = string.find(xml, "<![CDATA[", at, true) end
+	local data
+	if BINARY then
+		------------------------------------------------ binary file
+		status(("building the binary file (%d instances)"):format(#nodes))
+		local report
+		data, report = RBXM.build(nodes, {
+			compress = OPTIONS.Compress ~= false,
+			default = binDefault,
+			yield = function() task.wait() end,
+		})
+		for _, probe in probes do if probe then pcall(probe.Destroy, probe) end end
+		table.clear(probes)
+		table.clear(nodes)
+		nodes = nil
+		assert(data:sub(1, 8) == "<roblox!" and data:sub(-9) == "</roblox>", "[kUSI] the binary file came out broken")
+		if OPTIONS.Debug then
+			print(("[kUSI] binary: %d classes, %d instances, %d property columns, %d shared strings%s"):format(
+				report.classes, report.instances, report.columns, report.shared,
+				report.dropped > 0 and (", " .. report.dropped .. " values dropped (another type than the rest of their column)") or ""))
 		end
+	else
+		table.insert(out, "</roblox>")
+		data = table.concat(out)
+		table.clear(out) -- the pieces aren't needed anymore, let them go before the checks/upload
+		out = nil
+
+		------------------------------------------------ structure check
+		-- counted with find (no copies): gsub built two more full-size strings and ran Studio out of memory
+		-- CDATA (script sources) is skipped: real sources can contain "<Item " / "</Item>" as text,
+		-- which made a fine file look broken
+		local opens, closes = 0, 0
+		do
+			local at, len = 1, #data
+			local nOpen = string.find(data, "<Item ", 1, true)
+			local nClose = string.find(data, "</Item>", 1, true)
+			local nData = string.find(data, "<![CDATA[", 1, true)
+			while at <= len do
+				local best = math.min(nOpen or math.huge, nClose or math.huge, nData or math.huge)
+				if best == math.huge then break end
+				if best == nData then
+					local _, e = string.find(data, CLOSE, nData + 9, true)
+					at = (e or len) + 1
+				elseif best == nOpen then
+					opens += 1
+					at = nOpen + 6
+				else
+					closes += 1
+					at = nClose + 7
+				end
+				-- refresh only the markers we've passed
+				if nOpen and nOpen < at then nOpen = string.find(data, "<Item ", at, true) end
+				if nClose and nClose < at then nClose = string.find(data, "</Item>", at, true) end
+				if nData and nData < at then nData = string.find(data, "<![CDATA[", at, true) end
+			end
+		end
+		assert(opens == closes, ("[kUSI] broken structure: %d <Item> vs %d </Item>"):format(opens, closes))
+		assert(utf8.len(data) ~= nil, "[kUSI] the file has invalid UTF-8")
 	end
-	assert(opens == closes, ("[kUSI] broken structure: %d <Item> vs %d </Item>"):format(opens, closes))
-	assert(utf8.len(xml) ~= nil, "[kUSI] the file has invalid UTF-8")
 
 	------------------------------------------------ output
-	local ext = isPlace and ".rbxlx" or ".rbxmx"
+	-- .rbxmx / .rbxlx for XML, .rbxm / .rbxl for binary (a FilePath with the other format's extension is fixed up)
+	local ext = (isPlace and ".rbxl" or ".rbxm") .. (BINARY and "" or "x")
 	local path = OPTIONS.FilePath or (isPlace and ("place_" .. game.PlaceId) or (target.Name:gsub("[^%w%-_ ]", "_")))
-	if not path:match("%.rbx[ml]x$") then path ..= ext end
+	local base, kind = path:match("^(.*)%.[Rr][Bb][Xx]([MmLl])[Xx]?$")
+	if base then path = base .. ".rbx" .. kind:lower() .. (BINARY and "" or "x") else path ..= ext end
 	local savedTo = path
 	local link, linkHost
 	if type(OPTIONS.Callback) == "function" then
-		OPTIONS.Callback(xml)
+		OPTIONS.Callback(data)
 		savedTo = "callback"
 	elseif writefile then
-		writefile(path, xml)
-		if OPTIONS.CopyToClipboard and setclipboard then pcall(setclipboard, xml) end
+		writefile(path, data)
+		if OPTIONS.CopyToClipboard and setclipboard and not BINARY then pcall(setclipboard, data) end
+	elseif BINARY then
+		-- nowhere to write a binary file: saveinstance hands the bytes back
+		savedTo = nil
 	else
 		-- nowhere to write: upload it and hand back a download link
 		status("uploading")
 		local hostOrErr
-		link, hostOrErr = uploadFile(path, xml)
+		link, hostOrErr = uploadFile(path, data)
 		if link then
 			linkHost = hostOrErr
 			savedTo = link
@@ -1452,7 +2134,7 @@ end
 			-- every host refused: give the text back (and copy it if we can) like before
 			warn("[kUSI] couldn't upload the file (" .. tostring(hostOrErr) .. ")")
 			savedTo = nil
-			if setclipboard then pcall(setclipboard, xml) end
+			if setclipboard then pcall(setclipboard, data) end
 		end
 	end
 	status(("done: %d instances, %d scripts decompiled"):format(written, decompiled))
@@ -1461,19 +2143,25 @@ end
 	local list = {}
 	for k, c in skipped do table.insert(list, ("%s ×%d"):format(k, c)) end
 	table.sort(list)
-	print(("[kUSI] %s: %d instances, %d properties, %d scripts decompiled (%.1f KB) in %.2f s")
-		:format(savedTo or "returned as text", written, props, decompiled, #xml / 1024, os.clock() - START))
+	print(("[kUSI] %s: %d instances, %d properties, %d scripts decompiled (%.1f KB, %s) in %.2f s")
+		:format(savedTo or (BINARY and "returned as bytes" or "returned as text"), written, props, decompiled, #data / 1024,
+			BINARY and ("binary" .. (OPTIONS.Compress ~= false and ", LZ4" or "")) or "XML", os.clock() - START))
 	if link then
 		print(("[kUSI] no writefile here: uploaded to %s (kept %s)%s → %s")
 			:format(linkHost.name, linkHost.keeps, setclipboard and ", link copied" or "", link))
 	end
 	if not savedTo then
-		print(("[kUSI] no writefile here: saveinstance returned the file text%s. Paste it into a file named %s and open it in Studio.")
-			:format(setclipboard and " and copied it to the clipboard" or "", path))
+		if BINARY then
+			print(("[kUSI] no writefile here: saveinstance returned the binary file as a string (%d bytes). Save those bytes as %s to open it in Studio.")
+				:format(#data, path))
+		else
+			print(("[kUSI] no writefile here: saveinstance returned the file text%s. Paste it into a file named %s and open it in Studio.")
+				:format(setclipboard and " and copied it to the clipboard" or "", path))
+		end
 	end
-	-- always shown: without an executor this box is the only way to copy the result
+	-- always shown: without an executor this box is the only way to copy the result (text only: bytes can't be pasted)
 	if link then pcall(showCopyBox, ("uploaded to %s (kept %s)"):format(linkHost.name, linkHost.keeps), link)
-	elseif not savedTo then pcall(showCopyBox, "file text (paste into " .. path .. ")", xml) end
+	elseif not savedTo and not BINARY then pcall(showCopyBox, "file text (paste into " .. path .. ")", data) end
 	if terrainNote then print("[kUSI] " .. terrainNote) end
 	if terrainGridIsReal then print("[kUSI] terrain saved from the real SmoothGrid") end
 	if #list > 0 then print("[kUSI] values left out (Studio uses defaults): " .. table.concat(list, ", ")) end
@@ -1490,9 +2178,9 @@ end
 		table.sort(rows)
 		print("[kUSI] left-out properties:\n" .. table.concat(rows, "\n"))
 	end
-	-- written: the path (like before). Uploaded: the download link. Neither: the file text itself
+	-- written: the path (like before). Uploaded: the download link. Neither: the file itself (text, or bytes for binary)
 	if link then return link end
-	if savedTo == nil then return xml end
+	if savedTo == nil then return data end
 	return path
 end
 
