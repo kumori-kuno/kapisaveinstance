@@ -1390,6 +1390,7 @@ local function saveinstance(target, options, extra)
 		skipped[vt] = (skipped[vt] or 0) + 1
 		return nil
 	end
+	local xmlShared, xmlSharedAt = {}, {} -- shared strings of the XML file, listed at its end
 	local encode
 	do
 		local OPTIONS_ENCODE = nil
@@ -1421,6 +1422,16 @@ local function saveinstance(target, options, extra)
 			if vt == "BinaryString" then
 				if type(v) ~= "string" then return skip(vt) end
 				return T("BinaryString", name, base64(v))
+			end
+			if vt == "SharedString" or vt == "NetAssetRef" then
+				if type(v) ~= "string" then return skip(vt) end
+				local key = xmlSharedAt[v]
+				if not key then
+					key = base64(RBXM.md5(v))
+					xmlSharedAt[v] = key
+					table.insert(xmlShared, v)
+				end
+				return T(vt, name, key)
 			end
 			if vt == "ContentId" then
 				if type(v) ~= "string" then return skip(vt) end
@@ -1514,7 +1525,8 @@ local function saveinstance(target, options, extra)
 			if type(v) ~= "string" then return skip(vt) end
 			return 0x01, v
 		end
-		if vt == "SharedString" then
+		-- NetAssetRef (a union's mesh, SolidMeshHolder) is stored the same way
+		if vt == "SharedString" or vt == "NetAssetRef" then
 			if type(v) ~= "string" then return skip(vt) end
 			return 0x1C, v
 		end
@@ -2066,6 +2078,13 @@ end
 				report.dropped > 0 and (", " .. report.dropped .. " values dropped (another type than the rest of their column)") or ""))
 		end
 	else
+		if #xmlShared > 0 then
+			table.insert(out, "<SharedStrings>")
+			for _, s in xmlShared do
+				table.insert(out, '<SharedString md5="' .. xmlSharedAt[s] .. '">' .. base64(s) .. "</SharedString>")
+			end
+			table.insert(out, "</SharedStrings>")
+		end
 		table.insert(out, "</roblox>")
 		data = table.concat(out)
 		table.clear(out) -- the pieces aren't needed anymore, let them go before the checks/upload
