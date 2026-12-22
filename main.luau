@@ -176,6 +176,10 @@ local DEFAULTS = {
 	-- Binary = true: a binary .rbxm / .rbxl instead of XML (left out: a FilePath ending in .rbxm / .rbxl turns it on)
 	-- Compress: LZ4 chunks in binary files (false stores them as-is, Studio loads both)
 	Binary = nil, Compress = true,
+	-- unions whose mesh can't be read get their shape scanned with raycasts:
+	-- "ask" shows a prompt first, true scans without asking, false saves them as plain boxes.
+	-- Left out: "ask", or false when ShowStatus = false (no kUSI windows at all)
+	SaveUnions = nil, UnionTimeLimit = 5, -- seconds of work per union
 }
 
 --------------------------------------------------------------- API dump (cached between calls)
@@ -970,6 +974,22 @@ do
 end
 
 
+--------------------------------------------------------------- where kUSI's own windows go
+-- gethui, else CoreGui, else PlayerGui. A LocalScript gets nil for CoreGui instead of an error,
+-- so it's checked that the window really landed somewhere.
+local function showOnScreen(gui)
+	if protectgui then pcall(protectgui, gui) end
+	local parent = gethui and select(2, pcall(gethui))
+	if typeof(parent) ~= "Instance" and type(parent) ~= "userdata" then
+		local ok, core = pcall(game.GetService, game, "CoreGui")
+		parent = ok and core or nil
+	end
+	if parent == nil or not pcall(function() gui.Parent = parent end) or gui.Parent == nil then
+		local lp = Players.LocalPlayer
+		gui.Parent = lp and lp:FindFirstChildOfClass("PlayerGui")
+	end
+end
+
 --------------------------------------------------------------- status label
 local function makeStatus(enabled)
 	if not enabled then return function() end, function() end end
@@ -986,11 +1006,1304 @@ local function makeStatus(enabled)
 	label.TextSize = 16
 	label.Text = "kUSI: starting"
 	label.Parent = gui
-	if protectgui then pcall(protectgui, gui) end
-	local parent = gethui and select(2, pcall(gethui))
-	if typeof(parent) ~= "Instance" and type(parent) ~= "userdata" then parent = game:GetService("CoreGui") end
-	if not pcall(function() gui.Parent = parent end) then gui.Parent = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+	showOnScreen(gui)
 	return function(text) label.Text = "kUSI: " .. text end, function() task.delay(2, gui.Destroy, gui) end
+end
+
+--------------------------------------------------------------- union scanner
+-- A game can't read a union's triangles, but it can shoot rays at them (the full story is in
+-- UnionScanner.lua). An IntersectAsync copy has precise collision, every ray hit gives the plane
+-- of a face, planes cut by each other give exact corners. Holes in the result get more rays.
+-- Not recoverable: per-part colors and closed-off hollow insides.
+local UnionScan = {}
+do
+	local FULL, EMPTY = 1, 0
+
+	---------------------------------------------------------------- polygons
+
+	-- Cuts a convex polygon. Returns the piece in front of the plane and the one behind it.
+	local function split(polygon, normal, distance, epsilon)
+		local count = #polygon
+		local sides = table.create(count)
+		local anyFront, anyBack = false, false
+		for i, point in polygon do
+			local side = normal:Dot(point) - distance
+			if side > epsilon then
+				anyFront = true
+			elseif side < -epsilon then
+				anyBack = true
+			else
+				side = 0
+			end
+			sides[i] = side
+		end
+		if not anyBack then
+			return polygon, nil
+		elseif not anyFront then
+			return nil, polygon
+		end
+		local front, back = {}, {}
+		for i, point in polygon do
+			local nextIndex = i % count + 1
+			local side, nextSide = sides[i], sides[nextIndex]
+			if side >= 0 then
+				table.insert(front, point)
+			end
+			if side <= 0 then
+				table.insert(back, point)
+			end
+			if side * nextSide < 0 then
+				-- always from the same end, so both neighbours get the same point
+				local a, b, sideA, sideB = point, polygon[nextIndex], side, nextSide
+				if sideA < 0 then
+					a, b, sideA, sideB = b, a, sideB, sideA
+				end
+				local crossing = a:Lerp(b, sideA / (sideA - sideB))
+				table.insert(front, crossing)
+				table.insert(back, crossing)
+			end
+		end
+		return front, back
+	end
+
+	local function areaOf(polygon)
+		local sum = Vector3.zero
+		for i = 2, #polygon - 1 do
+			sum += (polygon[i] - polygon[1]):Cross(polygon[i + 1] - polygon[1])
+		end
+		return sum.Magnitude / 2
+	end
+
+	local function centerOf(polygon)
+		local sum = Vector3.zero
+		for _, point in polygon do
+			sum += point
+		end
+		return sum / #polygon
+	end
+
+	local function boxOf(polygon)
+		local low, high = polygon[1], polygon[1]
+		for _, point in polygon do
+			low, high = low:Min(point), high:Max(point)
+		end
+		return low, high
+	end
+
+	local function overlaps(lowA, highA, lowB, highB)
+		return lowA.X <= highB.X and highA.X >= lowB.X
+			and lowA.Y <= highB.Y and highA.Y >= lowB.Y
+			and lowA.Z <= highB.Z and highA.Z >= lowB.Z
+	end
+
+	---------------------------------------------------------------- the scan
+
+	-- A copy whose collision is the exact shape.
+	local function preciseCopy(union, game)
+		local GeometryService = game:GetService("GeometryService")
+		local copy
+		if union.CollisionFidelity == Enum.CollisionFidelity.PreciseConvexDecomposition then
+			copy = union:Clone()
+			copy:ClearAllChildren()
+		else
+			local block = Instance.new("Part")
+			block.Size = Vector3.one * math.min(union.Size.Magnitude * 1.5 + 1, 2048)
+			block.CFrame = union.CFrame
+			local ok, result = pcall(GeometryService.IntersectAsync, GeometryService, union, { block }, {
+				CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition,
+				SplitApart = false,
+			})
+			if not ok or not result[1] then
+				error(`kUSI: couldn't make a precise copy of {union:GetFullName()}: {if ok then "empty result" else result}`, 0)
+			end
+			copy = result[1]
+		end
+		copy.Anchored = true
+		copy.CanQuery = true
+		copy.CanCollide = true
+		copy.Transparency = 1
+		return copy
+	end
+
+	-- Where a ray meets the shape. In and out are in box sizes, so a stretched copy gives the same numbers.
+	local function markOf(world, size, origin, direction)
+		local hit = world:Raycast(origin * size, direction * size)
+		return hit and hit.Position / size or false
+	end
+
+	-- The precise copy in its own physics world, centered on zero, where floats are the most exact.
+	-- A union's shape isn't always centered on its CFrame: box is where it really is.
+	local function worldOf(union, game)
+		local box = CFrame.new(union.CFrame:PointToObjectSpace(union.ExtentsCFrame.Position))
+		local copy = preciseCopy(union, game)
+		local world = Instance.new("WorldModel")
+		world.Name = "kUSI_UnionScan"
+		world.Archivable = false
+		copy.CFrame = (union.CFrame * box):ToObjectSpace(copy.CFrame)
+		copy.Parent = world
+		world.Parent = game:GetService("Workspace")
+		return world, box
+	end
+
+	-- Is this union the shape that was already scanned?
+	local function sameShape(union, known, game)
+		local world = worldOf(union, game)
+		local size, wrong = union.Size, 0
+		for _, mark in known.Marks do
+			local position = markOf(world, size, mark[1], mark[2])
+			if (position == false) ~= (mark[3] == false) or position and (position - mark[3]).Magnitude > 0.002 then
+				wrong += 1
+			end
+		end
+		world:Destroy()
+		return wrong <= 3 -- rays that only graze an edge can go either way
+	end
+
+	local function scan(union, settings, game)
+		local resolution = settings.Resolution or 24
+		local maxRounds = settings.Rounds or 5
+		local maxPlanes = settings.MaxPlanes or 1500
+		local budget = settings.Budget or 0.008
+		local timeLimit = settings.TimeLimit or 10
+
+		local started = os.clock()
+		local size = union.Size
+		local world, box = worldOf(union, game)
+
+		local rays, workTime, sliceStart = 0, 0, os.clock()
+		local function breathe()
+			local now = os.clock()
+			if now - sliceStart > budget then
+				workTime += now - sliceStart
+				sliceStart = now
+				if workTime > timeLimit then
+					error("kUSI: took too long", 0)
+				end
+				task.wait()
+				sliceStart = os.clock()
+			end
+		end
+
+		local longest = math.max(size.X, size.Y, size.Z)
+		local spacing = longest / resolution
+		local epsilon = math.max(longest * 2e-5, 1e-4) -- two points closer than this are the same
+		local step = math.min(math.max(longest * 2e-4, 1e-3), math.min(size.X, size.Y, size.Z) / 20)
+		local half = size / 2
+		local random = Random.new(1)
+
+
+		local function cast(origin, direction)
+			rays += 1
+			return world:Raycast(origin, direction)
+		end
+
+		-- Rays only tell the truth when they start in the open. The exact collision is made of
+		-- pieces with gaps between them, so from inside the union a ray sees faces that aren't
+		-- there. Every ray here starts at an "eye": a point another ray already flew through.
+
+		-- Looks from the eye at a spot on a plane. true: there's a face. false: the ray reached
+		-- the spot and there was nothing. nil: something was in the way.
+		local function look(eye, point, normal)
+			local path = point - eye
+			local along = path:Dot(normal)
+			if along > -epsilon then
+				return nil -- behind the plane, or too flat to say
+			end
+			local hit = cast(eye, path * (1 + math.min(step / -along, 1)))
+			if not hit then
+				return false
+			end
+			local off = (hit.Position - point).Magnitude
+			if off < epsilon * 5 then
+				-- right at an edge the direction can be off, that says nothing
+				return if (hit.Normal - normal).Magnitude < 1e-3 then true else nil
+			end
+			return if hit.Distance > path.Magnitude then false else nil
+		end
+
+		-- A ray that lands right on an edge can report a direction that's no face at all. A real
+		-- face is still there a bit further, and in two directions: an edge is only one.
+		local function isReal(eye, point, normal)
+			local side = normal:Cross(if math.abs(normal.X) < 0.7 then Vector3.xAxis else Vector3.yAxis).Unit
+			local up = normal:Cross(side)
+			local first
+			for i = 0, 11 do
+				local angle = i * math.pi / 6 + 0.1
+				local offset = side * math.cos(angle) + up * math.sin(angle)
+				if (not first or math.abs(first:Dot(offset)) < 0.7) and look(eye, point + offset * step * 4, normal) then
+					if first then
+						return true
+					end
+					first = offset
+				end
+			end
+			return false
+		end
+
+		local planes = {} -- { normal, distance, low, high, hits = { { point, eye } } }
+		local lookup = {} -- normal, rounded -> planes
+
+		-- Remembers the plane of a hit and returns it, or nil if there's no real face.
+		local function addHit(point, normal, eye)
+			local distance = normal:Dot(point)
+			local x, y, z = normal.X * 50, normal.Y * 50, normal.Z * 50
+			local found
+			for _, kx in { math.floor(x), math.ceil(x) } do
+				for _, ky in { math.floor(y), math.ceil(y) } do
+					for _, kz in { math.floor(z), math.ceil(z) } do
+						local bucket = lookup[Vector3.new(kx, ky, kz)]
+						if bucket and not found then
+							for _, plane in bucket do
+								if math.abs(plane.distance - distance) < epsilon * 8 and plane.normal:Dot(normal) > 0.99999 then
+									found = plane
+									break
+								end
+							end
+						end
+					end
+				end
+			end
+			if found then
+				found.low, found.high = found.low:Min(point), found.high:Max(point)
+				table.insert(found.hits, { point = point, eye = eye })
+				return found
+			end
+			-- close to an edge the direction can be a few degrees off, but the point is still good
+			for _, plane in planes do
+				if math.abs(plane.normal:Dot(point) - plane.distance) < epsilon * 4 and plane.normal:Dot(normal) > 0.998 then
+					return plane
+				end
+			end
+			if not isReal(eye, point, normal) then
+				return nil
+			end
+			local plane = { normal = normal, distance = distance, low = point, high = point, hits = { { point = point, eye = eye } } }
+			table.insert(planes, plane)
+			if #planes > maxPlanes then
+				error(`kUSI: more than {maxPlanes} faces`, 0)
+			end
+			local seen = {}
+			for _, kx in { math.floor(x), math.ceil(x) } do
+				for _, ky in { math.floor(y), math.ceil(y) } do
+					for _, kz in { math.floor(z), math.ceil(z) } do
+						local key = Vector3.new(kx, ky, kz)
+						if not seen[key] then
+							seen[key] = true
+							lookup[key] = lookup[key] or {}
+							table.insert(lookup[key], plane)
+						end
+					end
+				end
+			end
+			return plane
+		end
+
+		-- Shoots, then bounces off what it hit, to find the faces only other faces can see.
+		local function probe(origin, direction, bounces)
+			for bounce = 0, bounces do
+				local hit = cast(origin, direction)
+				if not hit then
+					break
+				end
+				local point, normal = hit.Position, hit.Normal
+				local back = (origin - point).Unit
+				addHit(point, normal, point + back * math.min(hit.Distance * 0.5, spacing))
+				if bounce < bounces then
+					origin = point + back * math.min(step, hit.Distance * 0.5)
+					direction = (normal + random:NextUnitVector() * 0.99).Unit * longest * 2
+				end
+			end
+		end
+
+		local function shootGrid()
+			for axis = 1, 3 do
+				local along = Vector3.FromAxis(Enum.Axis:GetEnumItems()[axis])
+				local u = Vector3.FromAxis(Enum.Axis:GetEnumItems()[axis % 3 + 1])
+				local v = Vector3.FromAxis(Enum.Axis:GetEnumItems()[(axis + 1) % 3 + 1])
+				local sizeU, sizeV, reach = size:Dot(u), size:Dot(v), size:Dot(along) / 2 + 1
+				local countU = math.max(math.ceil(sizeU / spacing), 6)
+				local countV = math.max(math.ceil(sizeV / spacing), 6)
+				for i = 1, countU do
+					for j = 1, countV do
+						-- a bit off the grid, so thin faces that line up with it aren't always missed
+						local point = u * ((i - 0.5 + random:NextNumber(-0.4, 0.4)) / countU - 0.5) * sizeU
+							+ v * ((j - 0.5 + random:NextNumber(-0.4, 0.4)) / countV - 0.5) * sizeV
+						probe(point + along * reach, along * -2 * reach, 3)
+						probe(point - along * reach, along * 2 * reach, 3)
+						breathe()
+					end
+				end
+			end
+			-- and at an angle, or a straight hole would never be hit
+			for _ = 1, resolution * resolution * 2 do
+				local target = Vector3.new(random:NextNumber(-0.5, 0.5), random:NextNumber(-0.5, 0.5), random:NextNumber(-0.5, 0.5)) * size
+				local direction = random:NextUnitVector() * longest * 2
+				probe(target - direction, direction * 2, 3)
+				breathe()
+			end
+		end
+
+		-- Feels out how big a face is, for faces only a few rays landed on. Knowing that keeps the
+		-- number of planes that have to be cut with each other low.
+		local function measure(plane)
+			local first = plane.hits[1]
+			local normal, eye, point = plane.normal, first.eye, first.point
+			local side = normal:Cross(if math.abs(normal.X) < 0.7 then Vector3.xAxis else Vector3.yAxis).Unit
+			local up = normal:Cross(side)
+			for i = 0, 11 do
+				local angle = i * math.pi / 6
+				local direction = side * math.cos(angle) + up * math.sin(angle)
+				local inside, outside = 0, nil
+				for _ = 1, 9 do
+					local distance = if outside then (inside + outside) / 2 else math.max(inside * 2, step * 8)
+					local spot = point + direction * distance
+					if look(eye, spot, normal) then
+						inside = distance
+						plane.low, plane.high = plane.low:Min(spot), plane.high:Max(spot)
+						table.insert(plane.hits, { point = spot, eye = eye })
+					else
+						if outside and outside - inside < inside * 0.15 then
+							break
+						end
+						outside = distance
+					end
+				end
+			end
+		end
+
+		-- Which parts of a plane are really a face. `pieces` gets the polygons.
+		local function facesOf(plane, pieces)
+			local normal = plane.normal
+			local low = plane.from:Max(-half - Vector3.one * epsilon)
+			local high = plane.to:Min(half + Vector3.one * epsilon)
+
+			local side = normal:Cross(if math.abs(normal.X) < 0.7 then Vector3.xAxis else Vector3.yAxis).Unit
+			local up = normal:Cross(side)
+			local middle = (low + high) / 2
+			middle -= normal * (normal:Dot(middle) - plane.distance)
+			local extent = (high - low).Magnitude + 1
+			local polygon = {
+				middle - side * extent - up * extent,
+				middle + side * extent - up * extent,
+				middle + side * extent + up * extent,
+				middle - side * extent + up * extent,
+			}
+			for _, axis in { Vector3.xAxis, Vector3.yAxis, Vector3.zAxis } do
+				if math.abs(normal:Dot(axis)) < 0.9999 then
+					local _, kept = split(polygon, axis, axis:Dot(high), epsilon)
+					polygon = kept
+					if polygon then
+						_, kept = split(polygon, -axis, -axis:Dot(low), epsilon)
+						polygon = kept
+					end
+					if not polygon then
+						return
+					end
+				end
+			end
+
+			-- the planes that can cut this one, and one that's the same plane facing the other way
+			local cutters, twin = {}, nil
+			for _, other in planes do
+				if other ~= plane and math.abs(other.normal:Dot(normal)) < 0.99999
+					and overlaps(low, high, other.from, other.to) then
+					table.insert(cutters, other)
+				elseif other.normal:Dot(normal) < -0.99999 and math.abs(other.distance + plane.distance) < epsilon * 8 then
+					twin = other
+				end
+			end
+
+			-- same surroundings as last time, same answer
+			local version = plane.version + (if twin then twin.version else 0)
+			for _, cutter in cutters do
+				version += cutter.version
+			end
+			if plane.faces and plane.seenVersion == version and plane.seenCutters == #cutters then
+				table.move(plane.faces, 1, #plane.faces, #pieces + 1, pieces)
+				return
+			end
+			local allPieces = pieces
+			pieces = {}
+
+			-- Is this piece of the plane a face? `near` are hits on the plane close to it.
+			local function check(piece, near)
+				if areaOf(piece) < epsilon * epsilon then
+					return EMPTY
+				end
+				local center = centerOf(piece)
+				local stride = math.max(#near // 4, 1)
+				for i = 1, math.min(#near, stride * 4), stride do
+					local seen = look(near[i].eye, center, normal)
+					if seen ~= nil then
+						return if seen then FULL else EMPTY
+					end
+				end
+				-- none of those see it, so try from outside the box
+				for i = 1, 8 do
+					local direction = if i == 1 then normal else (normal + random:NextUnitVector() * 0.95).Unit
+					local seen = look(center + direction * longest * 2, center, normal)
+					if seen ~= nil then
+						return if seen then FULL else EMPTY
+					end
+				end
+				return EMPTY
+			end
+
+			local function visit(piece, index, hits, near)
+				local pieceLow, pieceHigh = boxOf(piece)
+				for i = index, #cutters do
+					local cutter = cutters[i]
+					if overlaps(pieceLow, pieceHigh, cutter.from, cutter.to) then
+						local front, back = split(piece, cutter.normal, cutter.distance, epsilon)
+						if front and back then
+							local frontHits, backHits = {}, {}
+							for _, hit in hits do
+								local side = cutter.normal:Dot(hit.point) - cutter.distance
+								if side > epsilon * 4 then
+									table.insert(frontHits, hit)
+								elseif side < -epsilon * 4 then
+									table.insert(backHits, hit)
+								end
+							end
+							local first = visit(front, i + 1, frontHits, if #frontHits > 0 then frontHits else near)
+							local second = visit(back, i + 1, backHits, if #backHits > 0 then backHits else near)
+							if first == second and first ~= nil then
+								return first -- the cut didn't matter, keep it in one piece
+							end
+							if first == FULL then
+								table.insert(pieces, { points = front, plane = plane })
+							elseif second == FULL then
+								table.insert(pieces, { points = back, plane = plane })
+							end
+							return nil -- mixed: whatever was a face is in the list already
+						end
+					end
+				end
+				breathe()
+				if (#hits == 0 or twin) and check(piece, near) == EMPTY then
+					return EMPTY
+				end
+				-- The collision can have paper-thin leftovers sticking out. Those are the only
+				-- faces that can be seen from both sides.
+				if twin then
+					local center = centerOf(piece)
+					for _ = 1, 6 do
+						if look(twin.hits[random:NextInteger(1, #twin.hits)].eye, center, -normal) then
+							return EMPTY
+						end
+					end
+				end
+				return FULL
+			end
+			if visit(polygon, 1, plane.hits, plane.hits) == FULL then
+				table.insert(pieces, { points = polygon, plane = plane })
+			end
+			plane.faces, plane.seenVersion, plane.seenCutters = pieces, version, #cutters
+			table.move(pieces, 1, #pieces, #allPieces + 1, allPieces)
+		end
+
+		-- Joins the polygons into one mesh and looks for edges without a neighbour.
+		-- Corners closer together than `weld` become one.
+		-- `patch` closes what's still open with flat pieces.
+		local function assemble(pieces, weld, patch)
+			local vertices, cells = {}, {}
+			local cell = weld * 4
+			local function indexOf(point)
+				point = point:Max(-half):Min(half)
+				local scaled = point / cell
+				local bx, by, bz = math.floor(scaled.X), math.floor(scaled.Y), math.floor(scaled.Z)
+				local margin = weld / cell
+				local fx, fy, fz = scaled.X - bx, scaled.Y - by, scaled.Z - bz
+				for x = if fx < margin then -1 else 0, if fx > 1 - margin then 1 else 0 do
+					for y = if fy < margin then -1 else 0, if fy > 1 - margin then 1 else 0 do
+						for z = if fz < margin then -1 else 0, if fz > 1 - margin then 1 else 0 do
+							for _, index in cells[Vector3.new(bx + x, by + y, bz + z)] or {} do
+								if (vertices[index] - point).Magnitude < weld then
+									return index
+								end
+							end
+						end
+					end
+				end
+				table.insert(vertices, point)
+				local key = Vector3.new(bx, by, bz)
+				cells[key] = cells[key] or {}
+				table.insert(cells[key], #vertices)
+				return #vertices
+			end
+
+			local loops = {}
+			for _, piece in pieces do
+				local loop = {}
+				for _, point in piece.points do
+					local index = indexOf(point)
+					if index ~= loop[#loop] and index ~= loop[1] then
+						table.insert(loop, index)
+					end
+				end
+				-- slivers thinner than the weld fold flat, so they go
+				local area, longestEdge = Vector3.zero, 0
+				for i, index in loop do
+					local a, b = vertices[loop[1]], vertices[index]
+					local c = vertices[loop[i % #loop + 1]]
+					area += (b - a):Cross(c - a)
+					longestEdge = math.max(longestEdge, (b - a).Magnitude)
+				end
+				if #loop >= 3 and area.Magnitude > weld * longestEdge * 2 then
+					table.insert(loops, { loop = loop, plane = piece.plane })
+				end
+				breathe()
+			end
+
+			-- Cutting leaves more pieces than needed. Join neighbours where that stays convex.
+			local owner = {} -- directed edge -> its loop
+			for _, entry in loops do
+				for i, a in entry.loop do
+					owner[a * 1048576 + entry.loop[i % #entry.loop + 1]] = entry
+				end
+			end
+			local function bends(a, b, c, normal)
+				local first, second = vertices[b] - vertices[a], vertices[c] - vertices[b]
+				return first:Cross(second):Dot(normal) / math.max(first.Magnitude, second.Magnitude)
+			end
+			local function isConvex(a, b, c, normal)
+				local first, second = (vertices[b] - vertices[a]).Unit, (vertices[c] - vertices[b]).Unit
+				return first:Cross(second):Dot(normal) > -0.02 and bends(a, b, c, normal) > -weld / 4
+			end
+			local function join(entry)
+				local loop, normal = entry.loop, entry.plane.normal
+				local count = #loop
+				for i, a in loop do
+					local b = loop[i % count + 1]
+					local other = owner[b * 1048576 + a]
+					if other and other ~= entry and other.plane == entry.plane then
+						local otherLoop = other.loop
+						local at = table.find(otherLoop, a) -- other goes b -> a -> ...
+						local joined = {}
+						for j = 0, count - 1 do
+							table.insert(joined, loop[(i + j) % count + 1]) -- b ... a
+						end
+						for j = 1, #otherLoop - 2 do
+							table.insert(joined, otherLoop[(at + j - 1) % #otherLoop + 1])
+						end
+						local size = #joined
+						local fitsB = isConvex(joined[size], b, joined[2], normal)
+						local fitsA = isConvex(joined[count - 1], a, joined[count % size + 1], normal)
+						-- the same point twice means it went around a hole, that can't be one piece
+						local simple, seen = true, {}
+						for _, index in joined do
+							simple = simple and not seen[index]
+							seen[index] = true
+						end
+						if simple and fitsA and fitsB then
+							for j, from in otherLoop do
+								owner[from * 1048576 + otherLoop[j % #otherLoop + 1]] = entry
+							end
+							owner[a * 1048576 + b], owner[b * 1048576 + a] = nil, nil
+							other.loop = nil
+							entry.loop = joined
+							return true
+						end
+					end
+				end
+				return false
+			end
+			for _, entry in loops do
+				while entry.loop and join(entry) do
+				end
+				breathe()
+			end
+			local joinedLoops = {}
+			for _, entry in loops do
+				if entry.loop then
+					table.insert(joinedLoops, entry)
+				end
+			end
+			loops = joinedLoops
+			-- points in the middle of a straight edge that no other face needs
+			local needed = {}
+			for _, entry in loops do
+				local loop = entry.loop
+				for i, b in loop do
+					local a, c = loop[(i - 2) % #loop + 1], loop[i % #loop + 1]
+					if bends(a, b, c, entry.plane.normal) > weld / 4 then
+						needed[b] = true
+					end
+				end
+			end
+			for _, entry in loops do
+				local kept = {}
+				for _, index in entry.loop do
+					if needed[index] then
+						table.insert(kept, index)
+					end
+				end
+				-- walking to a point and straight back leaves nothing in between
+				local i = 1
+				while #kept > 2 and i <= #kept do
+					local before, after = kept[(i - 2) % #kept + 1], kept[i % #kept + 1]
+					if before == after or kept[i] == after then
+						table.remove(kept, i)
+						i = math.max(i - 2, 1)
+					else
+						i += 1
+					end
+				end
+				entry.loop = kept
+			end
+
+			-- Corners of one polygon can lie in the middle of its neighbour's edge. Give the
+			-- neighbour that corner too, or there'd be hairline cracks.
+			local order = {}
+			for index in needed do
+				table.insert(order, index)
+			end
+			table.sort(order, function(a, b)
+				return vertices[a].X < vertices[b].X
+			end)
+			local function firstAfter(x)
+				local low, high = 1, #order + 1
+				while low < high do
+					local middle = (low + high) // 2
+					if vertices[order[middle]].X < x then
+						low = middle + 1
+					else
+						high = middle
+					end
+				end
+				return low
+			end
+			local between = {}
+			local function pointsBetween(a, b)
+				local key = if a < b then a * 1048576 + b else b * 1048576 + a
+				local found = between[key]
+				if not found then
+					found = {}
+					local from, to = vertices[math.min(a, b)], vertices[math.max(a, b)]
+					local span = to - from
+					local length = span.Magnitude
+					local unit = span / length
+					local low, high = from:Min(to) - Vector3.one * weld, from:Max(to) + Vector3.one * weld
+					for i = firstAfter(low.X), #order do
+						local index = order[i]
+						local point = vertices[index]
+						if point.X > high.X then
+							break
+						end
+						if index ~= a and index ~= b and point.Y >= low.Y and point.Y <= high.Y and point.Z >= low.Z and point.Z <= high.Z then
+							local along = (point - from):Dot(unit)
+							if along > 0 and along < length and (from + unit * along - point).Magnitude < weld then
+								table.insert(found, { index = index, along = along })
+							end
+						end
+					end
+					table.sort(found, function(x, y)
+						return x.along < y.along
+					end)
+					between[key] = found
+					breathe()
+				end
+				return found, a > b
+			end
+
+			local triangles, normals, edges, owners = {}, {}, {}, {}
+			local function addTriangle(a, b, c, normal)
+				table.insert(triangles, { a, b, c })
+				table.insert(normals, normal)
+			end
+			for _, entry in loops do
+				local loop, normal = {}, entry.plane.normal
+				if #entry.loop < 3 then
+					continue
+				end
+				for i, a in entry.loop do
+					local b = entry.loop[i % #entry.loop + 1]
+					table.insert(loop, a)
+					local points, reversed = pointsBetween(a, b)
+					for j = 1, #points do
+						table.insert(loop, points[if reversed then #points + 1 - j else j].index)
+					end
+				end
+				for i, a in loop do
+					local b = loop[i % #loop + 1]
+					edges[a * 1048576 + b] = (edges[a * 1048576 + b] or 0) + 1
+					owners[a * 1048576 + b] = entry.plane
+				end
+				-- a fan from a corner, if that leaves no flat triangles, else from the middle
+				local best
+				for start = 1, #loop do
+					local smallest = math.huge
+					for i = 1, #loop - 2 do
+						local a = vertices[loop[start]]
+						local b = vertices[loop[(start + i - 1) % #loop + 1]]
+						local c = vertices[loop[(start + i) % #loop + 1]]
+						local cross = (b - a):Cross(c - a)
+						local height = cross:Dot(normal) / math.max((b - a).Magnitude, (c - a).Magnitude, (c - b).Magnitude)
+						smallest = math.min(smallest, height)
+					end
+					if smallest > weld / 2 then
+						best = start
+						break
+					end
+				end
+				if best then
+					for i = 1, #loop - 2 do
+						addTriangle(loop[best], loop[(best + i - 1) % #loop + 1], loop[(best + i) % #loop + 1], normal)
+					end
+				elseif #loop == 3 then
+					addTriangle(loop[1], loop[2], loop[3], normal)
+				else
+					local corners = {}
+					for i, index in loop do
+						corners[i] = vertices[index]
+					end
+					table.insert(vertices, centerOf(corners))
+					for i, a in loop do
+						addTriangle(#vertices, a, loop[i % #loop + 1], normal)
+					end
+				end
+				breathe()
+			end
+
+			if patch then
+				-- the edges without a neighbour always add up to rings, so walk those and fill them
+				local missing, starts = {}, {}
+				local count = {}
+				for _, triangle in triangles do
+					for corner = 1, 3 do
+						local a, b = triangle[corner], triangle[corner % 3 + 1]
+						count[a * 1048576 + b] = (count[a * 1048576 + b] or 0) + 1
+					end
+				end
+				for key, amount in count do
+					local a, b = key // 1048576, key % 1048576
+					for _ = 1, amount - (count[b * 1048576 + a] or 0) do
+						missing[b] = missing[b] or {}
+						table.insert(missing[b], a)
+						table.insert(starts, b)
+					end
+				end
+				for _, start in starts do
+					local path, at = { start }, { [start] = 1 }
+					while true do
+						local onward = missing[path[#path]]
+						local index = onward and table.remove(onward)
+						if not index then
+							break
+						end
+						local from = at[index]
+						if not from then
+							table.insert(path, index)
+							at[index] = #path
+							continue
+						end
+						-- back at a point it already passed: that's a ring
+						local corners = {}
+						for i = from, #path do
+							table.insert(corners, vertices[path[i]])
+						end
+						if #corners >= 3 then
+							table.insert(vertices, centerOf(corners))
+							local normal = Vector3.zero
+							for i, corner in corners do
+								normal += (corner - corners[1]):Cross(corners[i % #corners + 1] - corners[1])
+							end
+							normal = if normal.Magnitude > 0 then normal.Unit else Vector3.yAxis
+							if #corners == 3 then
+								addTriangle(path[from], path[from + 1], path[from + 2], normal)
+							else
+								for i = from, #path do
+									addTriangle(#vertices, path[i], path[if i == #path then from else i + 1], normal)
+								end
+							end
+						end
+						for i = #path, from + 1, -1 do
+							at[path[i]] = nil
+							path[i] = nil
+						end
+					end
+				end
+			end
+
+			-- Studio only takes meshes where every edge has exactly two triangles. Where two
+			-- parts of the shape touch in an edge there are four, so split its points: pair each
+			-- triangle with the one across the solid, and only paired triangles share points.
+			local parent = table.create(#triangles * 3)
+			for i = 1, #triangles * 3 do
+				parent[i] = i
+			end
+			local function find(i)
+				while parent[i] ~= i do
+					parent[i] = parent[parent[i]]
+					i = parent[i]
+				end
+				return i
+			end
+			local halves = {}
+			for i, triangle in triangles do
+				for corner = 1, 3 do
+					local a, b = triangle[corner], triangle[corner % 3 + 1]
+					local key = if a < b then a * 1048576 + b else b * 1048576 + a
+					halves[key] = halves[key] or {}
+					table.insert(halves[key], {
+						forward = a < b, normal = normals[i],
+						low = i * 3 - 3 + (if a < b then corner else corner % 3 + 1),
+						high = i * 3 - 3 + (if a < b then corner % 3 + 1 else corner),
+					})
+				end
+			end
+			for key, list in halves do
+				if #list > 2 then
+					local along = (vertices[key % 1048576] - vertices[key // 1048576]).Unit
+					local side = list[1].normal
+					local up = along:Cross(side)
+					for _, half in list do
+						local into = half.normal:Cross(if half.forward then along else -along)
+						half.angle = math.atan2(into:Dot(up), into:Dot(side))
+					end
+					table.sort(list, function(a, b)
+						if math.abs(a.angle - b.angle) > 1e-4 then
+							return a.angle > b.angle
+						end
+						return a.forward and not b.forward
+					end)
+				end
+				-- like brackets: every triangle goes with the first free one after it
+				local waiting = {}
+				for i = 1, #list * 2 do
+					local half = list[(i - 1) % #list + 1]
+					if half.paired then
+						continue
+					elseif half.forward then
+						if i <= #list then
+							table.insert(waiting, half)
+						end
+					elseif #waiting > 0 then
+						local other = table.remove(waiting)
+						half.paired, other.paired = true, true
+						parent[find(half.low)] = find(other.low)
+						parent[find(half.high)] = find(other.high)
+					end
+				end
+				breathe()
+			end
+			local renamed, used = {}, {}
+			for i, triangle in triangles do
+				for corner, index in triangle do
+					local root = find(i * 3 - 3 + corner)
+					if not renamed[root] then
+						table.insert(used, vertices[index])
+						renamed[root] = #used
+					end
+					triangle[corner] = renamed[root]
+				end
+			end
+
+			-- Some edges can still be shared by four, when a shape touches itself. Those get an
+			-- extra point in the middle, one for each pair.
+			for _ = 1, 8 do
+				local users, touched, again = {}, {}, false
+				for i, triangle in triangles do
+					for corner = 1, 3 do
+						local key = triangle[corner] * 1048576 + triangle[corner % 3 + 1]
+						users[key] = users[key] or {}
+						table.insert(users[key], { i, corner })
+					end
+				end
+				local function halve(use, middle)
+					local triangle = triangles[use[1]]
+					local a, b, c = triangle[use[2]], triangle[use[2] % 3 + 1], triangle[(use[2] + 1) % 3 + 1]
+					triangles[use[1]] = { a, middle, c }
+					addTriangle(middle, b, c, normals[use[1]])
+					touched[use[1]] = true
+				end
+				for key, list in users do
+					local a, b = key // 1048576, key % 1048576
+					local others = users[b * 1048576 + a]
+					if a < b and #list > 1 and others and #others == #list then
+						for i = 2, #list do
+							again = true
+							if not touched[list[i][1]] and not touched[others[i][1]] and list[i][1] ~= others[i][1] then
+								table.insert(used, (used[a] + used[b]) / 2)
+								halve(list[i], #used)
+								halve(others[i], #used)
+							end
+						end
+					end
+				end
+				if not again then
+					break
+				end
+			end
+
+			-- Studio also turns down triangles that are thin as a hair. Close up the ones with a
+			-- tiny side, and for the others swap the long side with the neighbour's diagonal.
+			for _ = 1, 12 do
+				local moved, changed, flips = {}, false, {}
+				local users = {}
+				for i, triangle in triangles do
+					for corner = 1, 3 do
+						users[triangle[corner] * 1048576 + triangle[corner % 3 + 1]] = { i, corner }
+					end
+				end
+				for i, triangle in triangles do
+					local sides, shortest, longest = {}, 1, 1
+					for corner = 1, 3 do
+						sides[corner] = (used[triangle[corner % 3 + 1]] - used[triangle[corner]]).Magnitude
+						shortest = if sides[corner] < sides[shortest] then corner else shortest
+						longest = if sides[corner] > sides[longest] then corner else longest
+					end
+					local area = (used[triangle[2]] - used[triangle[1]]):Cross(used[triangle[3]] - used[triangle[1]]).Magnitude
+					if area > sides[longest] * step then
+						continue
+					end
+					if sides[shortest] < step * 3 then
+						local a, b = triangle[shortest], triangle[shortest % 3 + 1]
+						if not moved[a] and not moved[b] then
+							moved[a], moved[b] = b, b
+							changed = true
+						end
+					elseif not flips[i] then
+						local a, b, c = triangle[longest], triangle[longest % 3 + 1], triangle[(longest + 1) % 3 + 1]
+						local use = users[b * 1048576 + a]
+						if use and not flips[use[1]] and use[1] ~= i then
+							local other = triangles[use[1]]
+							local d = other[(use[2] + 1) % 3 + 1]
+							-- not when that edge is there already
+							if d ~= c and not users[c * 1048576 + d] and not users[d * 1048576 + c] then
+								triangles[i], triangles[use[1]] = { a, d, c }, { d, b, c }
+								normals[i] = normals[use[1]]
+								flips[i], flips[use[1]] = true, true
+								changed = true
+							end
+						end
+					end
+				end
+				if not changed then
+					break
+				end
+				local kept, keptNormals = {}, {}
+				for i, triangle in triangles do
+					local a, b, c = moved[triangle[1]] or triangle[1], moved[triangle[2]] or triangle[2], moved[triangle[3]] or triangle[3]
+					if a ~= b and b ~= c and c ~= a then
+						table.insert(kept, { a, b, c })
+						table.insert(keptNormals, normals[i])
+					end
+				end
+				triangles, normals = kept, keptNormals
+			end
+
+			local open = {}
+			for key, count in edges do
+				local a, b = key // 1048576, key % 1048576
+				if (edges[b * 1048576 + a] or 0) ~= count then
+					table.insert(open, { vertices[a], vertices[b], owners[key] })
+				end
+			end
+			return used, triangles, normals, open
+		end
+
+		local round, best, bestPieces, bestWeld = 0, nil, nil, nil
+		local function run()
+			shootGrid()
+			while true do
+				local pieces = {}
+				for _, plane in planes do
+					-- how far past its hits a face may go: less when it was hit a lot, and more
+					-- when the last round left a hole next to it
+					if not plane.measured then
+						plane.measured = if #plane.hits < 60 then "felt" else "hit"
+						if plane.measured == "felt" then
+							measure(plane)
+							breathe()
+						end
+					end
+					local low, high = plane.low, plane.high
+					if not plane.from or plane.grow or (low:Max(plane.from) - low).Magnitude + (high:Min(plane.to) - high).Magnitude > 0 then
+						local gap = (high - low).Magnitude * (if plane.measured == "felt" then 0.3 else 3 / math.sqrt(#plane.hits))
+						local reach = Vector3.one * math.clamp(gap, step * 4, spacing * 2.5) * 1.3 ^ (plane.growth or 0)
+						plane.from, plane.to = low - reach, high + reach
+						plane.version = (plane.version or 0) + 1
+						plane.grow = false
+					end
+				end
+				for _, plane in planes do
+					facesOf(plane, pieces)
+				end
+				local vertices, triangles, normals, open = assemble(pieces, epsilon * 12)
+				local usedWeld = epsilon * 12
+				-- hairline cracks: round faces come out of the collision a hair off
+				for _, weld in { 24, 48 } do
+					if #open > 0 then
+						local looser = { assemble(pieces, epsilon * weld) }
+						if #looser[4] < #open then
+							vertices, triangles, normals, open = table.unpack(looser)
+							usedWeld = epsilon * weld
+						end
+					end
+				end
+				if not best or #open <= best.OpenEdges or not best.Closed and #open == 0 then
+					best = {
+						Vertices = vertices, Triangles = triangles, Normals = normals,
+						Closed = #open == 0 and #triangles > 0, OpenEdges = #open,
+					}
+					bestPieces, bestWeld = pieces, usedWeld
+				end
+				-- No holes can also mean the rays missed a whole hole in the union. So look at the
+				-- result all over, there should be a face everywhere.
+				if #open == 0 then
+					for _, piece in pieces do
+						local points, hits = piece.points, piece.plane.hits
+						for i = 2, #points - 1 do
+							local a, b, c = points[1], points[i], points[i + 1]
+							for _ = 1, math.ceil((b - a):Cross(c - a).Magnitude / (spacing * spacing)) do
+								local x, y = random:NextNumber(0.05, 0.95), random:NextNumber(0.05, 0.95)
+								if x + y > 1 then
+									x, y = 1 - x, 1 - y
+								end
+								local spot = a + (b - a) * x + (c - a) * y
+								local seen = look(hits[random:NextInteger(1, #hits)].eye, spot, piece.plane.normal)
+								if seen == nil then
+									seen = look(spot + piece.plane.normal * longest * 2, spot, piece.plane.normal)
+								end
+								-- once more next to it, a ray can slip through between two blocks
+								if seen == false and look(hits[random:NextInteger(1, #hits)].eye, spot:Lerp((a + b + c) / 3, 0.02), piece.plane.normal) == false then
+									table.insert(open, { spot, spot, piece.plane })
+								end
+							end
+							breathe()
+						end
+					end
+					best.Closed = #open == 0 and #triangles > 0
+					best.OpenEdges = #open
+				end
+				if #open == 0 or round >= maxRounds then
+					break
+				end
+				round += 1
+				-- a face is missing next to every open edge
+				local shots = math.clamp(6000 // #open, 6, 60)
+				for _, edge in open do
+					local from, to, hits = edge[1], edge[2], edge[3].hits
+					if not edge[3].grow then
+						edge[3].grow, edge[3].growth = true, (edge[3].growth or 0) + 1
+					end
+					-- the eyes closest to the hole, out of a handful
+					local eyes, middle = {}, (from + to) / 2
+					for _ = 1, 24 do
+						table.insert(eyes, hits[random:NextInteger(1, #hits)].eye)
+					end
+					table.sort(eyes, function(a, b)
+						return (a - middle).Magnitude < (b - middle).Magnitude
+					end)
+					for shot = 1, shots do
+						local eye = eyes[shot % 8 + 1]
+						local target = from:Lerp(to, random:NextNumber()) + random:NextUnitVector() * spacing * random:NextNumber() ^ 3
+						probe(eye, (target - eye) * 4, 1)
+					end
+					breathe()
+				end
+			end
+		end
+
+		sliceStart = os.clock()
+		local ok, result = xpcall(run, function(problem)
+			return if type(problem) == "string" and problem:find("^kUSI:") then problem else debug.traceback(tostring(problem))
+		end)
+		workTime += os.clock() - sliceStart
+		local marks = {}
+		for i = 1, 150 do
+			local target = Vector3.new(random:NextNumber(-0.5, 0.5), random:NextNumber(-0.5, 0.5), random:NextNumber(-0.5, 0.5))
+			local away = random:NextUnitVector() * 2
+			marks[i] = { target - away, away * 2, markOf(world, size, target - away, away * 2) }
+		end
+		world:Destroy()
+		if not best then
+			error(result, 0)
+		end
+		result = best
+		if not best.Closed then
+			timeLimit = math.huge
+			sliceStart = os.clock()
+			best.Vertices, best.Triangles, best.Normals = assemble(bestPieces, bestWeld, true)
+			workTime += os.clock() - sliceStart
+		end
+		for i, vertex in result.Vertices do
+			result.Vertices[i] = vertex + box.Position
+		end
+		result.Marks, result.Size, result.Offset = marks, size, box.Position
+		result.Finished = ok
+		result.Rounds = round
+		result.Planes = #planes
+		result.Rays = rays
+		result.WorkTime = workTime
+		result.TotalTime = os.clock() - started
+		return result
+	end
+
+	---------------------------------------------------------------- what to do with it
+
+	-- Shows the scan in game. Put it on a part with AssetService:CreateMeshPartAsync(Content.fromObject(mesh)).
+	-- Numbers as steps from the one before: one byte for -64..63, else three.
+	local function packIndices(indices)
+		local out = table.create(#indices)
+		local previous = 0
+		for i, index in indices do
+			local delta = index - previous
+			previous = index
+			if delta >= -64 and delta < 64 then
+				out[i] = string.char(delta % 128)
+			else
+				delta %= 8388608
+				out[i] = string.char(128 + delta // 65536, delta // 256 % 256, delta % 256)
+			end
+		end
+		return string.pack("<I8", #indices) .. table.concat(out)
+	end
+
+	-- The bytes a file keeps in SolidMeshHolder, the finished mesh of a union.
+	local function toSolidMesh(scan, color)
+		local positions, normals = table.create(#scan.Vertices), {}
+		for i, vertex in scan.Vertices do
+			positions[i] = string.pack("<fff", vertex.X, vertex.Y, vertex.Z)
+		end
+		-- Faces that meet at a shallow angle are pieces of a curve (balls, cylinders): their corners
+		-- share a blended normal, so they look round and not faceted.
+		local around = {}
+		for i, triangle in scan.Triangles do
+			for _, index in triangle do
+				around[index] = around[index] or {}
+				if not table.find(around[index], scan.Normals[i]) then
+					table.insert(around[index], scan.Normals[i])
+				end
+			end
+		end
+		local corners, cornerNormals, cornerColors = {}, {}, {}
+		local normalIndices = {}
+		for i, triangle in scan.Triangles do
+			local flat = scan.Normals[i]
+			for _, index in triangle do
+				local normal = Vector3.zero
+				for _, other in around[index] do
+					if other:Dot(flat) > 0.93 then -- about 20 degrees
+						normal += other
+					end
+				end
+				normal = normal.Unit
+				local key = normal // 1e-4
+				if not normalIndices[key] then
+					table.insert(normals, string.pack("<fff", normal.X, normal.Y, normal.Z))
+					normalIndices[key] = #normals - 1
+				end
+				table.insert(corners, index - 1)
+				table.insert(cornerNormals, normalIndices[key])
+				table.insert(cornerColors, 0)
+			end
+		end
+		local paint = color or Color3.new(1, 1, 1)
+		local body = "SolidMesh" .. string.pack("<I4", 0)
+			.. string.pack("<I8", #positions) .. table.concat(positions)
+			.. string.pack("<I8", #normals) .. table.concat(normals)
+			.. string.pack("<I8", 0) -- UVs, unions have none
+			.. string.pack("<I8", 1) .. string.pack("<fff", paint.R, paint.G, paint.B)
+			.. packIndices(corners) .. packIndices(cornerNormals) .. packIndices({}) .. packIndices(cornerColors)
+		return "\3\1" .. string.pack("<I8I4", #body, #body) .. body
+	end
+
+	UnionScan.scan, UnionScan.sameShape = scan, sameShape
+
+	-- SolidMeshHolder bytes for one union. A file wants the mesh at its original size (InitialSize).
+	function UnionScan.meshFor(union, result)
+		local size, natural = union.Size, union.MeshSize
+		if natural.Magnitude == 0 then natural = size end
+		local offset = union.CFrame:PointToObjectSpace(union.ExtentsCFrame.Position)
+		local shift = offset - (result.Offset * size / result.Size)
+		local vertices, normals = {}, {}
+		for i, vertex in result.Vertices do
+			vertices[i] = (vertex * size / result.Size + shift) * natural / size
+		end
+		for i, normal in result.Normals do
+			local scaled = normal * result.Size / natural
+			normals[i] = scaled.Unit
+		end
+		return toSolidMesh({ Vertices = vertices, Triangles = result.Triangles, Normals = normals }, union.Color),
+			offset.Magnitude > 1e-4
+	end
+end
+
+--------------------------------------------------------------- "save unions?" prompt
+local UNION_FIX = 'for _, u in workspace:GetDescendants() do if u:IsA("PartOperation") and u.CollisionFidelity == Enum.CollisionFidelity.Box then u.CollisionFidelity = Enum.CollisionFidelity.Default end end'
+local ASK_SECONDS = 60 -- no answer by then counts as a no, so a save never hangs
+-- true / false for the button that was clicked, false when time runs out, nil when there's no screen to ask on
+local function askUnions()
+	local answer
+	local guis, buttons = {}, {}
+	local function build()
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "kUSI_Unions"
+		gui.IgnoreGuiInset = true
+		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 1e6 + 2
+		local frame = Instance.new("Frame")
+		frame.AnchorPoint = Vector2.new(0.5, 0.5)
+		frame.Position = UDim2.fromScale(0.5, 0.5)
+		frame.Size = UDim2.fromOffset(400, 122)
+		frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+		frame.Parent = gui
+		Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+		local head = Instance.new("TextLabel")
+		head.BackgroundTransparency = 1
+		head.Position = UDim2.fromOffset(16, 12)
+		head.Size = UDim2.new(1, -32, 0, 48)
+		head.Font = Enum.Font.GothamBold
+		head.TextSize = 15
+		head.TextColor3 = Color3.new(1, 1, 1)
+		head.TextWrapped = true
+		head.Text = "Attempt to save unions? this could take longer."
+		head.Parent = frame
+		local function button(name, text, position, color, value)
+			local b = Instance.new("TextButton")
+			b.Name = name
+			b.Position = position
+			b.Size = UDim2.new(0.5, -20, 0, 34)
+			b.BackgroundColor3 = color
+			b.Font = Enum.Font.GothamBold
+			b.TextSize = 14
+			b.TextColor3 = Color3.new(1, 1, 1)
+			b.Text = text
+			b.Parent = frame
+			Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+			b.MouseButton1Click:Connect(function() if answer == nil then answer = value end end)
+			return b
+		end
+		button("Yes", "Yes", UDim2.new(0, 14, 0, 74), Color3.fromRGB(40, 140, 80), true)
+		table.insert(buttons, button("No", "No", UDim2.new(0.5, 6, 0, 74), Color3.fromRGB(70, 70, 80), false))
+		table.insert(guis, gui)
+		return gui
+	end
+	local RunService = game:GetService("RunService")
+	-- same screens as the copy box: our own on a client / in edit mode, every player's on a server
+	if RunService:IsClient() or not RunService:IsRunning() then
+		showOnScreen(build())
+	else
+		for _, plr in Players:GetPlayers() do
+			local pg = plr:FindFirstChildOfClass("PlayerGui")
+			if pg then build().Parent = pg end
+		end
+	end
+	local ends = os.clock() + ASK_SECONDS
+	while answer == nil do
+		local left = math.ceil(ends - os.clock())
+		local open = false
+		for _, gui in guis do open = open or gui.Parent ~= nil end
+		if not open or left <= 0 then break end
+		for _, b in buttons do b.Text = ("No (%d)"):format(left) end
+		task.wait(0.1)
+	end
+	local timedOut = os.clock() >= ends
+	for _, gui in guis do gui:Destroy() end
+	if answer == nil and timedOut then return false end
+	return answer
 end
 
 --------------------------------------------------------------- copy box
@@ -1071,14 +2384,7 @@ local function showCopyBox(title, text)
 	local RunService = game:GetService("RunService")
 	-- client / edit mode: our own screen. Server in a play test: every player's screen
 	if RunService:IsClient() or not RunService:IsRunning() then
-		local gui = build()
-		if protectgui then pcall(protectgui, gui) end
-		local parent = gethui and select(2, pcall(gethui))
-		if typeof(parent) ~= "Instance" then parent = game:GetService("CoreGui") end
-		if not pcall(function() gui.Parent = parent end) then
-			local lp = Players.LocalPlayer
-			gui.Parent = lp and lp:FindFirstChildOfClass("PlayerGui")
-		end
+		showOnScreen(build())
 	else
 		for _, plr in Players:GetPlayers() do
 			local pg = plr:FindFirstChildOfClass("PlayerGui")
@@ -1121,6 +2427,7 @@ local OPTION_ALIASES = {
 	saveterrain = { "SaveTerrain" }, terrainbackup = { "TerrainBackup" },
 	terrainminy = { "TerrainMinY" }, terrainmaxy = { "TerrainMaxY" },
 	binary = { "Binary" }, rbxm = { "Binary" }, binaryformat = { "Binary" }, savebinary = { "Binary" }, xml = { "Binary", true },
+	saveunions = { "SaveUnions" }, scanunions = { "SaveUnions" }, uniontimelimit = { "UnionTimeLimit" },
 	compress = { "Compress" }, compression = { "Compress" }, lz4 = { "Compress" }, disablecompression = { "Compress", true },
 	-- accepted so scripts written for other savers don't break; nothing to do here
 	decompileroptions = { false }, antiidle = { false },
@@ -1378,6 +2685,87 @@ local function saveinstance(target, options, extra)
 			if not refs[obj] then collect(obj, false) if refs[obj] then table.insert(list, obj) end end
 		end
 		table.insert(extraFolders, { name = "Nil Instances", items = list })
+	end
+
+	------------------------------------------------ unions nobody can read
+	local unionShapes = {} -- union → { mesh = SolidMeshHolder bytes, offCentered = bool }
+	local unionNote
+	do
+		local wanted = OPTIONS.SaveUnions
+		if type(wanted) == "string" then
+			wanted = wanted:lower()
+			if wanted == "true" then wanted = true elseif wanted == "false" then wanted = false end
+		end
+		if wanted == nil then wanted = OPTIONS.ShowStatus and "ask" or false end
+		local SHAPE = {
+			{ name = "SolidMeshHolder", vt = "NetAssetRef", hidden = true }, { name = "AssetId", vt = "ContentId", hidden = true },
+			{ name = "MeshData2", vt = "SharedString", hidden = true }, { name = "MeshData", vt = "BinaryString", hidden = true },
+		}
+		local unions = {}
+		if not scriptsOnly then
+			for obj in refs do
+				if obj:IsA("PartOperation") then
+					local readable = false
+					for _, p in SHAPE do
+						local ok, v = read(obj, p)
+						if ok and type(v) == "string" and v ~= "" then readable = true break end
+					end
+					if not readable then table.insert(unions, obj) end
+				end
+			end
+			table.sort(unions, function(a, b) return refIndex[a] < refIndex[b] end)
+		end
+		if #unions > 0 and wanted == "ask" then
+			status("waiting for an answer about unions")
+			local asked = os.clock()
+			local okA, answer = pcall(askUnions)
+			if not okA then warn("[kUSI] couldn't ask about unions: " .. tostring(answer)) end
+			wanted = okA and answer
+			START += os.clock() - asked
+			if wanted == nil or not okA then
+				unionNote = ("%d unions saved as boxes: there was nobody to ask. SaveUnions = true scans them without asking"):format(#unions)
+			end
+		end
+		if #unions > 0 and wanted then
+			-- an executor can bring its own scan(union, settings, game), for when kUSI itself runs in a slow Luau VM
+			local scan = exists("__kusi_scanunion", "function", UnionScan.scan)
+			local known = {} -- the same union placed many times is only scanned once
+			local scans, saved, gaps, why = 0, 0, 0, {}
+			for i, union in unions do
+				status(("scanning union %d / %d"):format(i, #unions))
+				local ok, problem = pcall(function()
+					local size, center = union.Size, union.CenterOfMass
+					local mesh = union.MeshSize
+					local key = ("%.3f %.3f %.3f %d %.3f %.3f %.3f"):format(mesh.X, mesh.Y, mesh.Z, union.TriangleCount,
+						math.abs(center.X / size.X), math.abs(center.Y / size.Y), math.abs(center.Z / size.Z))
+					known[key] = known[key] or {}
+					local result
+					for _, other in known[key] do
+						if UnionScan.sameShape(union, other, game) then result = other break end
+					end
+					if not result then
+						result = scan(union, { TimeLimit = OPTIONS.UnionTimeLimit }, game)
+						scans += 1
+						if result.Marks then table.insert(known[key], result) end
+					end
+					local bytes, offCentered = UnionScan.meshFor(union, result)
+					unionShapes[union] = { mesh = bytes, offCentered = offCentered }
+					if not result.Closed then gaps += 1 end
+				end)
+				if ok then saved += 1 else why[tostring(problem)] = (why[tostring(problem)] or 0) + 1 end
+				task.wait()
+			end
+			unionNote = ("unions: %d of %d rebuilt from %d scans%s"):format(saved, #unions, scans,
+				gaps > 0 and (", %d with small gaps filled in (those can still open as boxes)"):format(gaps) or "")
+			-- their collision is a box until Studio works it out again, only the command bar can do that
+			if saved > 0 then
+				unionNote ..= "\n[kUSI] scanned unions collide as boxes at first. In Studio, select them and set CollisionFidelity to Default, or paste this in the command bar: "
+					.. UNION_FIX
+			end
+			for problem, n in why do warn(("[kUSI] union scan failed ×%d: %s"):format(n, problem)) end
+		elseif #unions > 0 and not unionNote then
+			unionNote = ("%d unions saved as boxes (SaveUnions = true scans their shape)"):format(#unions)
+		end
 	end
 
 	------------------------------------------------ pass 2: write
@@ -1884,6 +3272,7 @@ end
 		local list = {}
 		local isScript = obj:IsA("LuaSourceContainer")
 		local isTerrain = obj:IsA("Terrain")
+		local shape = unionShapes[obj]
 		if isTerrain then
 			-- the real voxel data when the executor can read it (like other executors' savers)
 			local grid = readTerrainBlob(obj, "SmoothGrid")
@@ -1904,6 +3293,8 @@ end
 			if scriptsOnly and not isScript and p.name ~= "Name" then continue end
 			local ok, v
 			if p.name == "Source" and isScript then ok, v = true, scriptSource(obj)
+			elseif shape and p.name == "SolidMeshHolder" then ok, v = true, shape.mesh
+			elseif shape and p.name == "OffCentered" then ok, v = true, shape.offCentered
 			elseif p.vt == "BinaryString" then
 				-- binary-only data: rebuilt from its methods when we know how, else read as usual
 				local blob = hiddenBinary(obj, obj.ClassName, p.name)
@@ -2182,6 +3573,7 @@ end
 	if link then pcall(showCopyBox, ("uploaded to %s (kept %s)"):format(linkHost.name, linkHost.keeps), link)
 	elseif not savedTo and not BINARY then pcall(showCopyBox, "file text (paste into " .. path .. ")", data) end
 	if terrainNote then print("[kUSI] " .. terrainNote) end
+	if unionNote then print("[kUSI] " .. unionNote) end
 	if terrainGridIsReal then print("[kUSI] terrain saved from the real SmoothGrid") end
 	if #list > 0 then print("[kUSI] values left out (Studio uses defaults): " .. table.concat(list, ", ")) end
 	for why, n in decompileFails do warn(("[kUSI] decompile failed ×%d: %s"):format(n, why)) end
